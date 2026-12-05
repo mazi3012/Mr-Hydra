@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hydra.invalid/spec/head-manifest.schema.json",
+  "title": "Hydra head manifest",
+  "type": "object",
+  "required": [
+    "name",
+    "version",
+    "contract",
+    "layer",
+    "event_types",
+    "config_keys"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "contract": {
+      "const": 1
+    },
+    "layer": {
+      "type": "string",
+      "minLength": 1
+    },
+    "event_types": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "config_keys": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    }
+  },
+  "additionalProperties": true
+}

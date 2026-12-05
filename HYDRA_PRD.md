@@ -55,6 +55,8 @@ Rules for the design:
 - A head that is not installed answers “not connected” and the CLI still works.
 - Pin the exact AGT version. It is a public preview and its APIs change.
 - Heads emit events. Only the core writes, chains, and signs the log, so a head cannot forge history.
+- The core is authoritative for trusted context and aggregate reservations. It passes both to a head for evaluation and serializes reservation plus decision logging; a head never owns shared counters or writes the log.
+- The core returns an allow decision only after its signed log append succeeds.
 
 ## 0.5 `hydra.yaml`
 
@@ -62,6 +64,9 @@ Rules for the design:
 version: 1
 log:
   path: ~/.local/share/hydra/log.jsonl
+signing:
+  # Generated once by `hydra init`; keep outside the repository and log.
+  key_dir: ~/.config/hydra/keys
 heads:
   actions:
     engine: agt
@@ -104,6 +109,10 @@ A `spec/` folder holds the only things all heads depend on.
 
 **Head interface:** defined in 0.13. Unknown fields in events are kept, never rejected.
 
+The core signs events with Ed25519. A signature contains the algorithm, a lowercase SHA-256 fingerprint of the raw public key as `key_id`, and the base64-encoded signature value. `hydra init` creates one per-install keypair in the per-user configuration directory; on POSIX, the directory is mode `0700` and the private key is mode `0600`. The private key is never stored in the repository or event log. The public-key fingerprint is shown at initialization and can be exported as a trust anchor. Commands must fail visibly if the key is missing or invalid; they never silently generate a replacement. This protects against edits to the log when the public key is trusted separately, not against an attacker controlling the same user account. Key rotation and stronger key stores are later work.
+
+The canonical event serialization and exact hash/signature payload are part of the shared contract and must be fixed with verification tests before implementing the log writer.
+
 ## 0.8 Spike (half a day, before anything else)
 
 1. Install a pinned AGT release and write three policies: payment limit, unknown vendor, dangerous shell command.
@@ -121,9 +130,9 @@ A `spec/` folder holds the only things all heads depend on.
 | --- | --- |
 | 0 | Spike and go/no-go |
 | 1 | Repo, `hydra.yaml`, CLI skeleton, `doctor`, shared schemas |
-| 2 | Head contract: manifest, JSON-lines protocol, discovery, `hydra heads` |
+| 2 | Head contract: manifest, JSON-lines process protocol, discovery, `hydra heads`, example head and conformance test |
 | 3 | Hash-chained signed log, `log`, `log verify` |
-| 4–5 | Actions head on AGT, starter policies, `check`, `test` |
+| 4–5 | Standalone actions head on AGT, starter policies, core-mediated atomic reservations, `check`, `test` |
 | 6 | Conformance test and a 20-line example head |
 | 7 | End-to-end demo, CI smoke test, README |
 
@@ -157,20 +166,21 @@ A `spec/` folder holds the only things all heads depend on.
 
 A head is any executable that speaks this contract. The core never imports a head, so any language works.
 
-- **Discovery:** executables named `hydra-head-&lt;name&gt;` on PATH, or listed under `heads:` in `hydra.yaml`.
-- **Manifest:** `hydra-head-&lt;name&gt; manifest` prints JSON with the head’s name, version, contract version, the layer it guards, the event types it emits, and the config keys it reads.
-- **Protocol:** JSON lines over stdin and stdout. The core sends `start`, `stop`, `status`, and `check`. The head replies with a status, a decision, or events.
-- **Events:** a head emits events; the core adds sequence, hash, and signature.
+- **Discovery:** executables named `hydra-head-&lt;name&gt;` on PATH, or explicitly configured under `heads:` in `hydra.yaml`. The core invokes the executable directly, never through a shell.
+- **Manifest:** `hydra-head-&lt;name&gt; manifest` prints one JSON manifest to stdout with `name`, `version`, `contract: 1`, `layer`, `event_types`, and `config_keys`. A contract mismatch makes the head unavailable with a clear diagnostic.
+- **Process protocol:** the core starts the executable with no arguments and exchanges one JSON object per line over stdin/stdout. Each request has a unique string `id`; the head returns exactly one response with that same `id`. Stdout is protocol-only; diagnostics go to stderr. Requests are `start` (the head's config block), `status`, `check` (`action`, core-supplied trusted `context`, and `action_hash`), and `stop`. Responses are `status_result`, `decision` (including head-produced events), `stopped`, or `error`.
+- **Events:** a head emits unsigned event fields; the core supplies schema version, sequence, timestamp, previous hash, hash, and Ed25519 signature. A head cannot append or sign its own log entries.
 - **Config:** a head reads only its own block under `heads:`.
 - **Versioning:** the manifest declares `contract: 1`. The core refuses a mismatch with a clear message.
-- **Failure:** a head that crashes or times out is reported as unavailable. Whether that counts as allow or deny is set per head in `hydra.yaml` (default deny for gating heads).
+- **Failure:** missing executables, crashes, timeouts, malformed JSON, invalid responses, and contract mismatches are reported as unavailable. Per-head failure behavior is configured in `hydra.yaml`; gating heads default to deny.
+- **Limits:** the core bounds message size and response time. It validates every response before using it. Unknown event fields are retained for forward compatibility.
 - **Conformance:** `hydra head test &lt;name&gt;` runs start, check, status, a malformed input, and a crash. A head must pass before it is listed.
 
-Example exchange:
+Example exchange (the core additionally sends trusted context and the approved action hash):
 
 ```json
-{"type":"check","id":"7","event":{"subject":"payment.create","amount":50000}}
-{"type":"decision","id":"7","decision":"deny","rule_id":"pay-limit","reason":"Over the 10,000 limit"}
+{"type":"check","id":"7","action":{"type":"payment.create","amount":50000},"context":{},"action_hash":"<core-computed digest>"}
+{"type":"decision","id":"7","decision":"deny","rule_id":"pay-limit","reason":"Over the 10,000 limit","events":[{"layer":"action","subject":"payment.create","decision":"deny","rule_id":"pay-limit","reason":"Over the 10,000 limit"}]}
 ```
 
 ---

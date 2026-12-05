@@ -15,9 +15,13 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "jsonschema==4.25.1",
     "pytest==9.2.0",
     "ruff==0.17.6",
 ]
+
+[project.scripts]
+hydra-head-example = "hydra_head_example:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
