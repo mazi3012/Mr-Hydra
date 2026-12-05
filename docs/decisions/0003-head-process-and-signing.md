@@ -1,6 +1,6 @@
 # 0003: Process-isolated heads and local signing key
 
-- **Status:** Accepted; implementation in progress
+- **Status:** Accepted; head contract and signed-log library merged in PRs #5 and #6; end-to-end integration in progress
 - **Date:** 2026-12-05
 
 ## Context
@@ -24,4 +24,4 @@ PR #3 delivered an action-gate prototype with an in-process AGT adapter and in-m
 
 ## Consequences
 
-The shared manifest/protocol/event schemas, example executable, generic subprocess client, and signed-log/key library are implemented in this development branch. Tests cover process failures and limits, key handling, JCS serialization, hash-chain and signature verification, tampering, and concurrent appends. The log format is fixed to RFC 8785 JCS, SHA-256, and Ed25519. CLI discovery, the standalone AGT head, user-facing log commands, and integration of action evaluation and reservations with `append_transaction` remain outstanding. Action decisions must use this transaction before side effects are exposed.
+The shared manifest/protocol/event schemas, example executable, generic subprocess client, and signed-log/key library were merged in PRs #5 and #6. Tests cover process failures and limits, key handling, JCS serialization, hash-chain and signature verification, tampering, and concurrent appends. The log format is fixed to RFC 8785 JCS, SHA-256, and Ed25519. CLI discovery, the standalone AGT head, user-facing log commands, and integration of action evaluation and reservations with `append_transaction` remain outstanding. Action decisions must use this transaction before side effects are exposed.
