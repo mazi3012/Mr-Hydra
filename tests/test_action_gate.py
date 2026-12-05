@@ -179,7 +179,7 @@ def test_core_import_does_not_load_agt() -> None:
             sys.executable,
             "-c",
             (
-                "import sys; import hydra.action_gate; "
+                "import sys; import hydra.action_gate; import hydra.head_process; "
                 "assert not any(name == 'agt' or name.startswith('agt.') "
                 "for name in sys.modules)"
             ),

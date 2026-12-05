@@ -1,6 +1,6 @@
 # Mr-Hydra
 
-The local AGT action-gate prototype was merged in [PR #3](https://github.com/mazi3012/Mr-Hydra/pull/3) on 2026-12-05. It includes a Hydra-owned action registry and validation layer, an isolated AGT adapter, a sample Rego policy, and focused tests.
+The local AGT action-gate prototype was merged in [PR #3](https://github.com/mazi3012/Mr-Hydra/pull/3) on 2026-12-05. It includes a Hydra-owned action registry and validation layer, an in-process AGT adapter, a sample Rego policy, and focused tests. Current development adds shared head schemas, a conformance-tested example executable, and a generic subprocess client. CLI discovery, the standalone AGT head, and the core-owned signed log remain outstanding.
 
 The prototype validates required fields, integer minor-unit money values, and payload size; keeps trusted context separate from action arguments; binds approval to an action digest; escapes and truncates policy messages; and atomically reserves in-memory daily aggregate limits.
 

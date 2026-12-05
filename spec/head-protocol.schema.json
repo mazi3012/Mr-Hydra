@@ -1,0 +1,253 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hydra.invalid/spec/head-protocol.schema.json",
+  "title": "Hydra head JSON-lines protocol",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/response"
+    }
+  ],
+  "$defs": {
+    "requestId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "event_type",
+        "layer",
+        "subject",
+        "action_hash",
+        "decision",
+        "reason"
+      ],
+      "properties": {
+        "event_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "layer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action_hash": {
+          "type": "string",
+          "minLength": 1
+        },
+        "decision": {
+          "enum": [
+            "allow",
+            "deny",
+            "quarantine"
+          ]
+        },
+        "rule_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "request": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "id",
+            "config"
+          ],
+          "properties": {
+            "type": {
+              "const": "start"
+            },
+            "id": {
+              "$ref": "#/$defs/requestId"
+            },
+            "config": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "id"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "status",
+                "stop"
+              ]
+            },
+            "id": {
+              "$ref": "#/$defs/requestId"
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "id",
+            "action",
+            "context",
+            "action_hash"
+          ],
+          "properties": {
+            "type": {
+              "const": "check"
+            },
+            "id": {
+              "$ref": "#/$defs/requestId"
+            },
+            "action": {
+              "type": "object"
+            },
+            "context": {
+              "type": "object"
+            },
+            "action_hash": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "response": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "id",
+            "status"
+          ],
+          "properties": {
+            "type": {
+              "const": "status_result"
+            },
+            "id": {
+              "$ref": "#/$defs/requestId"
+            },
+            "status": {
+              "enum": [
+                "ready",
+                "unavailable"
+              ]
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "id",
+            "decision",
+            "rule_id",
+            "reason",
+            "events"
+          ],
+          "properties": {
+            "type": {
+              "const": "decision"
+            },
+            "id": {
+              "$ref": "#/$defs/requestId"
+            },
+            "decision": {
+              "enum": [
+                "allow",
+                "deny",
+                "quarantine"
+              ]
+            },
+            "rule_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "events": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/event"
+              }
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "id"
+          ],
+          "properties": {
+            "type": {
+              "const": "stopped"
+            },
+            "id": {
+              "$ref": "#/$defs/requestId"
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "id",
+            "code",
+            "message"
+          ],
+          "properties": {
+            "type": {
+              "const": "error"
+            },
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": true
+        }
+      ]
+    }
+  }
+}
