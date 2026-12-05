@@ -1,6 +1,6 @@
 # Mr-Hydra
 
-The local AGT action-gate prototype was merged in [PR #3](https://github.com/mazi3012/Mr-Hydra/pull/3) on 2026-12-05. It includes a Hydra-owned action registry and validation layer, an in-process AGT adapter, a sample Rego policy, and focused tests. Current development adds shared head schemas, a conformance-tested example executable, a generic subprocess client, and a core-owned RFC 8785/JCS Ed25519 JSONL log with explicit key creation and loading. CLI discovery, the standalone AGT head, and integration of the log with action evaluation and CLI commands remain outstanding.
+The [AGT action-gate prototype](https://github.com/mazi3012/Mr-Hydra/pull/3) provides a Hydra-owned action registry and validation layer, an in-process AGT adapter, a sample Rego policy, and focused tests. [PR #5](https://github.com/mazi3012/Mr-Hydra/pull/5) added shared head schemas, a conformance-tested example executable, and a generic subprocess client. [PR #6](https://github.com/mazi3012/Mr-Hydra/pull/6) added the core-owned RFC 8785/JCS Ed25519 JSONL log and explicit signing-key creation and loading. CLI discovery, the standalone AGT head, and integration of the log with action evaluation and CLI commands remain outstanding.
 
 The prototype validates required fields, integer minor-unit money values, and payload size; keeps trusted context separate from action arguments; binds approval to an action digest; escapes and truncates policy messages; and atomically reserves in-memory daily aggregate limits.
 
@@ -8,7 +8,7 @@ The prototype validates required fields, integer minor-unit money values, and pa
 
 ## Development
 
-The prototype requires Python 3.11 or newer and OPA 1.23.0 on `PATH`. Install the pinned Python dependencies and development tools, then run:
+The v1 core and CLI use Python 3.11 or newer. Heads are language-agnostic executables communicating through the JSON-lines contract; the example action policy uses Rego through AGT. The prototype requires OPA 1.23.0 on `PATH`. Install the pinned Python dependencies and development tools, then run:
 
 ```sh
 python -m pip install -e '.[dev]'
