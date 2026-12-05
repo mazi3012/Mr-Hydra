@@ -11,6 +11,8 @@ requires-python = ">=3.11"
 dependencies = [
     "agt-policies==5.0.0",
     "agent-control-specification==0.3.1b1",
+    "cryptography==51.0.1",
+    "rfc8785==0.1.4",
 ]
 
 [project.optional-dependencies]

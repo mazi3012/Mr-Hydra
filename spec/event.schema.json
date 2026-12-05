@@ -62,7 +62,7 @@
           "contentEncoding": "base64"
         }
       },
-      "additionalProperties": true
+      "additionalProperties": false
     },
     "event_type": {
       "type": "string",
