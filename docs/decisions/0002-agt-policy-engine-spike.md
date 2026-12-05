@@ -1,6 +1,6 @@
 # 0002: AGT policy-engine spike
 
-- **Status:** Approved for a local prototype; not approval for release
+- **Status:** Implemented as a local prototype; release not approved
 - **Date:** 2026-12-05
 - **Recommendation:** Go for a local prototype only, with Hydra-owned hardening; reassess before release.
 
@@ -38,3 +38,9 @@ Proceed with a local prototype only if the owner accepts the following Hydra-own
 - Keep AGT behind one adapter and pin each separately-versioned package. Recheck release maturity and repeat the benchmark before a public release.
 
 The owner approved a local AGT prototype with Hydra hardening on 2026-12-05. This approval does not authorize a public release or opening a pull request.
+
+## Prototype implementation
+
+The local prototype was merged in [PR #3](https://github.com/mazi3012/Mr-Hydra/pull/3) on 2026-12-05. `src/hydra/action_gate.py` provides the action registry, host-side validation, trusted-context separation, action-digest binding, safe policy messages, and atomic in-memory daily reservations. `src/hydra/agt_adapter.py` isolates the AGT runtime integration; `tests/fixtures/agt/` contains the sample policy and manifest. `tests/test_action_gate.py` and `tests/test_agt_adapter.py` cover the wrapper and integration cases.
+
+The prototype does not implement durable reservations, crash recovery, the shared signed event log, or cross-language canonicalization for action digests. These remain release-blocking gaps; the local prototype approval is not release approval.

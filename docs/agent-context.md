@@ -24,6 +24,8 @@ Record information when it is likely to change a future implementation or avoid 
 
 Do not record every tool call, routine command, transient status, or full conversation. Keep activity history in Git commits and GitHub issues/PRs; use repository records for the durable conclusion and link to that history.
 
+When the user reports that a PR has merged, update the relevant status documentation with verified delivered work and remaining gaps. Link the merged PR and implementation evidence; do not treat a merge as proof that all related product requirements are complete.
+
 ## Decision records
 
 For a material decision, create `docs/decisions/NNNN-short-title.md` with:

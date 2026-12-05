@@ -1,6 +1,10 @@
 # Mr-Hydra
 
-Hydra is at the local action-gate prototype stage. Product scope and intended behavior are documented in `HYDRA_PRD.md`; the AGT integration spike and its limitations are recorded in `docs/decisions/0002-agt-policy-engine-spike.md`.
+The local AGT action-gate prototype was merged in [PR #3](https://github.com/mazi3012/Mr-Hydra/pull/3) on 2026-12-05. It includes a Hydra-owned action registry and validation layer, an isolated AGT adapter, a sample Rego policy, and focused tests.
+
+The prototype validates required fields, integer minor-unit money values, and payload size; keeps trusted context separate from action arguments; binds approval to an action digest; escapes and truncates policy messages; and atomically reserves in-memory daily aggregate limits.
+
+**Still outstanding:** daily reservations are not durable or crash-safe, the action digest is not a cross-language canonicalization contract, and the Hydra-owned signed event log is not implemented. This is not a production-ready release. Product scope and intended behavior are documented in `HYDRA_PRD.md`; the AGT spike and prototype limitations are recorded in `docs/decisions/0002-agt-policy-engine-spike.md`.
 
 ## Development
 
