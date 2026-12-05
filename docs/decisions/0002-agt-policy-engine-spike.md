@@ -1,6 +1,6 @@
 # 0002: AGT policy-engine spike
 
-- **Status:** Proposed; owner decision pending
+- **Status:** Approved for a local prototype; not approval for release
 - **Date:** 2026-12-05
 - **Recommendation:** Go for a local prototype only, with Hydra-owned hardening; reassess before release.
 
@@ -37,4 +37,4 @@ Proceed with a local prototype only if the owner accepts the following Hydra-own
 - Bind the approved action identity to execution and write the shared timestamped, hash-chained, signed event log in Hydra.
 - Keep AGT behind one adapter and pin each separately-versioned package. Recheck release maturity and repeat the benchmark before a public release.
 
-This is not approval to begin implementation or launch. The owner must accept or reject the recommendation before the next phase.
+The owner approved a local AGT prototype with Hydra hardening on 2026-12-05. This approval does not authorize a public release or opening a pull request.
