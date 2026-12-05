@@ -16,6 +16,7 @@ These rules apply to every agent working in this repository.
 - Avoid unrelated refactors and generated or temporary repository files. Do not add dead code, unused functions, speculative abstractions, or empty scaffolding.
 - Remove only temporary files created for the current task. Do not remove existing files or user changes as cleanup without approval.
 - Run the smallest relevant checks and report failures or missing checks accurately.
+- For Python changes, use `make check` when the project defines it.
 
 ## Decisions and GitHub workflow
 

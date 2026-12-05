@@ -1,0 +1,20 @@
+agent_control_specification_version: "0.3.1-beta"
+metadata:
+  name: hydra-action-gate-test
+policies:
+  hydra_actions:
+    type: rego
+    bundle: ./policy
+    query: data.hydra.verdict
+intervention_points:
+  pre_tool_call:
+    policy_target: "$.tool_call.args"
+    policy_target_kind: tool_args
+    tool_name_from: "$.tool_call.name"
+    policy:
+      id: hydra_actions
+tools:
+  payment.create:
+    type: Tool
+  shell.exec:
+    type: Tool
