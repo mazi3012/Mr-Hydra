@@ -37,3 +37,8 @@ These rules apply to every agent working in this repository.
 - This repository includes local LTM (`ltm/bin/ltm.py`, wrapped by the `hydra-ltm` MCP server and `.agents/hooks.json`). Follow `.agents/skills/ltm/SKILL.md`.
 - At the start of a session, call `ltm_recall` (or `python3 ltm/bin/ltm.py files --limit 10` and `python3 ltm/bin/ltm.py decisions --limit 10`) before broad exploration.
 - Whenever a material decision is made or a milestone completes, save a checkpoint (`ltm_checkpoint` or `ltm.py checkpoint`) capturing the `decisions` array with rationale.
+
+## Troubleshooting
+
+- Before fixing a bug or error, check `docs/troubleshooting.md` and search LTM history (`ltm_search` or `python3 ltm/bin/ltm.py search "<keyword>"`), following `.agents/skills/troubleshooting/SKILL.md`.
+- Record verified fixes in an LTM checkpoint and update `docs/troubleshooting.md` when an issue is novel and reusable.

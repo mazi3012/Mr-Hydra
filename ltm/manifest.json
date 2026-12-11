@@ -19,10 +19,15 @@
     "ltm/bin/ltm_mcp.py"
   ],
   "hooks": [
-    ".agents/hooks.json"
+    ".agents/hooks.json",
+    ".kiro/hooks/ltm-postturn-capture.json"
   ],
   "steering": [
-    ".agents/skills/ltm/SKILL.md"
+    ".agents/skills/ltm/SKILL.md",
+    ".agents/skills/troubleshooting/SKILL.md",
+    ".kiro/steering/ltm-operations.md",
+    ".kiro/steering/ltm-memory-format.md",
+    ".kiro/steering/troubleshooting.md"
   ],
   "managed_patches": [
     {
