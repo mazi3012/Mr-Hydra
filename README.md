@@ -2,7 +2,7 @@
 
 Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions: an agent proposes an action, Hydra validates and evaluates it (Microsoft AGT + Hydra business rules), commits a tamper-evident signed log entry, and only then executes the side effect.
 
-> **Status:** Phase 1.1 (workspace skeleton + CI + LICENSE) merged via PR #11. Phase 1.2 (this branch) adds core domain types and the strict JSON/minor-unit parser in `hydra-core` — no daemon, policy engine, or store yet. The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
+> **Status:** Phase 1.1 (workspace skeleton + CI + LICENSE) merged via PR #11; Phase 1.2 (core domain types + strict JSON/minor-unit parser) merged via PR #12. Phase 1.3 (this branch) adds RFC 8785 JCS canonicalization, SHA-256 hashing, and Ed25519 signing in `hydra-core` — still no daemon, policy engine, or store yet. The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
 >
 > **Threat boundary (PRD §1.3):** Hydra protects against a mistaken or prompt-injected agent that can only reach its HTTP API with an agent token. It does **not** protect against a process with direct OS read/write access to `data_dir`, signing keys, or connector credentials — run the agent as a separate OS user or container/sandbox.
 
@@ -19,7 +19,7 @@ Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtim
 
 ## Building
 
-Phase 1.1 initialized the Cargo workspace skeleton and CI. Phase 1.2 (this branch) implements the core domain types and strict parser in `hydra-core` — **no engine features beyond parsing yet**; JCS/hashing/signing lands in Phase 1.3. See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
+Phase 1.1 initialized the Cargo workspace skeleton and CI. Phase 1.2 implements the core domain types and strict parser in `hydra-core`; Phase 1.3 (this branch) adds JCS canonicalization, SHA-256, and Ed25519 signing — **still no daemon, policy engine, or store**. See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
 
 Workspace layout (PRD §3.1): `crates/hydra-core`, `crates/hydra-policy`, `crates/hydra-store`, `crates/hydra-runtime`, `crates/hydra-server`, `crates/hydra-cli` (produces the `hydra` binary). Only `hydra-policy` may depend on `agentmesh`/`serde_yaml` (§3.1 boundary rule); external dependencies are added per phase after API verification (Phase 1.4 adds `agentmesh = "=4.0.0"`).
 
@@ -45,6 +45,17 @@ All untrusted action JSON enters through `hydra_core::parse_action_request` (PRD
 - Domain types: `ActionRequest`, `RequestId`, `MinorUnit`, `Decision` (`allow`/`deny`/`needs_approval`), `RunState` (§4.9), `ParamKind`/`ParamSpec`/`ActionSchema`/`ActionRegistry` (§4.2 shapes; the `hydra.yaml` loader that populates them lands in Phase 2.1).
 
 Dependencies added in this phase (verified against crates.io before use, per PRD §0): `serde` 1.0.230 (derive), `serde_json` 1.0.157, `thiserror` 2.0.21.
+
+## Canonicalization, hashing & signing (Phase 1.3)
+
+`hydra-core` now provides the cryptographic primitives every Hydra hash and signature is built on (PRD §4.1, §4.8):
+
+- **RFC 8785 JCS canonicalization** (`canonicalize`, `canonicalize_value`): via `serde_json_canonicalizer` 0.4.1 (ECMAScript value semantics — UTF-16 key ordering, minimal string escaping, `Number::toString` float formatting via `ryu-js`). Verified byte-exactly against the **official RFC 8785 test vectors** (`cyberphone/json-canonicalization` `testdata/`, committed under `crates/hydra-core/tests/vectors/`; git blob SHAs verified against upstream). Numbers in parsed `Value`s are first normalized through the nearest IEEE-754 double (§3.2.1) so a JavaScript verifier computes identical bytes.
+- **SHA-256** (`sha256`, `sha256_hex`): `sha2` 0.10.9; verified against FIPS 180-4 known answers.
+- **`action_hash`** (§4.1): `ActionRequest::action_hash()` = `lowercase_hex(SHA-256(JCS({"type": ..., "params": ...})))`; `canonical_payload_bytes()` returns the exact bytes stored as the §4.8 `payloads` row.
+- **Ed25519 signing** (`SigningKey`, `VerifyingKey`): `ed25519-dalek` 2.1.1 over 32-byte digests; `sign_base64`/`verify_base64` implement §4.8's `signature = base64(Ed25519_sign(32_digest_bytes))`. Verified against RFC 8032 §7.1 TEST 1–3; signing is deterministic, tampering fails verification.
+
+Dependencies added in this phase (newest lines satisfying workspace `rust-version = "1.70"`, verified against crates.io MSRVs — newer lines need rust ≥1.71–1.88): `serde_json_canonicalizer` 0.4.1, `sha2` 0.10.9, `ed25519-dalek` 2.1.1, `base64` 0.22.1.
 
 ## License
 
