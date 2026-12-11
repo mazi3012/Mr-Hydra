@@ -2,13 +2,13 @@
 
 Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions: an agent proposes an action, Hydra validates and evaluates it (Microsoft AGT + Hydra business rules), commits a tamper-evident signed log entry, and only then executes the side effect.
 
-> **Status:** Phase 1.1 (workspace skeleton + CI + LICENSE) merged via PR #11; Phase 1.2 (core domain types + strict JSON/minor-unit parser) merged via PR #12. Phase 1.3 (this branch) adds RFC 8785 JCS canonicalization, SHA-256 hashing, and Ed25519 signing in `hydra-core` — still no daemon, policy engine, or store yet. The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
+> **Status:** Phase 1.1 (workspace skeleton + CI + LICENSE) merged via PR #11; Phase 1.2 (core domain types + strict JSON/minor-unit parser) merged via PR #12; Phase 1.3 (RFC 8785 JCS + SHA-256 + Ed25519) merged via PR #13. Phase 1.4 (this branch) is the AGT spike: `hydra-policy` gains a fail-closed adapter over the pinned Microsoft AGT (`agentmesh =4.0.0`) policy engine, with PRD §2/§4.3 rewritten to the verified API — still no daemon or store yet. The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
 >
 > **Threat boundary (PRD §1.3):** Hydra protects against a mistaken or prompt-injected agent that can only reach its HTTP API with an agent token. It does **not** protect against a process with direct OS read/write access to `data_dir`, signing keys, or connector credentials — run the agent as a separate OS user or container/sandbox.
 
 ## Repository contents
 
-- `HYDRA_PRD.md`: Product and engine requirements — canonical v1 build contract (Part 1, §0–§7) plus v1.5–v4 roadmap (Part 2). §2/§4.3 are provisional until the Phase 1.4 AGT spike.
+- `HYDRA_PRD.md`: Product and engine requirements — canonical v1 build contract (Part 1, §0–§7) plus v1.5–v4 roadmap (Part 2). §2/§4.3 were verified against pinned `agentmesh =4.0.0` source in Phase 1.4.
 - [`AGENTS.md`](AGENTS.md): Repository operating rules for agents, including the merged Hydra build rules (PRD §0 + §7, delimited section at the end of the file).
 - `.github/copilot-instructions.md`: Copilot-facing pointers to the repository operating rules.
 - [`docs/agent-context.md`](docs/agent-context.md): Durable context and decision-record guidelines.
@@ -19,9 +19,9 @@ Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtim
 
 ## Building
 
-Phase 1.1 initialized the Cargo workspace skeleton and CI. Phase 1.2 implements the core domain types and strict parser in `hydra-core`; Phase 1.3 (this branch) adds JCS canonicalization, SHA-256, and Ed25519 signing — **still no daemon, policy engine, or store**. See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
+Phase 1.1 initialized the Cargo workspace skeleton and CI. Phase 1.2 implements the core domain types and strict parser in `hydra-core`; Phase 1.3 adds JCS canonicalization, SHA-256, and Ed25519 signing (merged via PR #13); Phase 1.4 (this branch) adds the AGT spike adapter in `hydra-policy` — **still no daemon or store**. See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
 
-Workspace layout (PRD §3.1): `crates/hydra-core`, `crates/hydra-policy`, `crates/hydra-store`, `crates/hydra-runtime`, `crates/hydra-server`, `crates/hydra-cli` (produces the `hydra` binary). Only `hydra-policy` may depend on `agentmesh`/`serde_yaml` (§3.1 boundary rule); external dependencies are added per phase after API verification (Phase 1.4 adds `agentmesh = "=4.0.0"`).
+Workspace layout (PRD §3.1): `crates/hydra-core`, `crates/hydra-policy`, `crates/hydra-store`, `crates/hydra-runtime`, `crates/hydra-server`, `crates/hydra-cli` (produces the `hydra` binary). Only `hydra-policy` may depend on `agentmesh`/`serde_yaml` (§3.1 boundary rule); external dependencies are added per phase after API verification (Phase 1.4 adds `agentmesh = "=4.0.0"` to `hydra-policy` only and raises the workspace `rust-version` 1.70 → 1.81, forced by the `ed25519-dalek =2.2.0` pin).
 
 Run the PRD §0/§7 gates locally before committing:
 
@@ -53,9 +53,21 @@ Dependencies added in this phase (verified against crates.io before use, per PRD
 - **RFC 8785 JCS canonicalization** (`canonicalize`, `canonicalize_value`): via `serde_json_canonicalizer` 0.4.1 (ECMAScript value semantics — UTF-16 key ordering, minimal string escaping, `Number::toString` float formatting via `ryu-js`). Verified byte-exactly against the **official RFC 8785 test vectors** (`cyberphone/json-canonicalization` `testdata/`, committed under `crates/hydra-core/tests/vectors/`; git blob SHAs verified against upstream). Numbers in parsed `Value`s are first normalized through the nearest IEEE-754 double (§3.2.1) so a JavaScript verifier computes identical bytes.
 - **SHA-256** (`sha256`, `sha256_hex`): `sha2` 0.10.9; verified against FIPS 180-4 known answers.
 - **`action_hash`** (§4.1): `ActionRequest::action_hash()` = `lowercase_hex(SHA-256(JCS({"type": ..., "params": ...})))`; `canonical_payload_bytes()` returns the exact bytes stored as the §4.8 `payloads` row.
-- **Ed25519 signing** (`SigningKey`, `VerifyingKey`): `ed25519-dalek` 2.1.1 over 32-byte digests; `sign_base64`/`verify_base64` implement §4.8's `signature = base64(Ed25519_sign(32_digest_bytes))`. Verified against RFC 8032 §7.1 TEST 1–3; signing is deterministic, tampering fails verification.
+- **Ed25519 signing** (`SigningKey`, `VerifyingKey`): `ed25519-dalek` 2.2.0 over 32-byte digests; `sign_base64`/`verify_base64` implement §4.8's `signature = base64(Ed25519_sign(32_digest_bytes))`. Verified against RFC 8032 §7.1 TEST 1–3; signing is deterministic, tampering fails verification.
 
-Dependencies added in this phase (newest lines satisfying workspace `rust-version = "1.70"`, verified against crates.io MSRVs — newer lines need rust ≥1.71–1.88): `serde_json_canonicalizer` 0.4.1, `sha2` 0.10.9, `ed25519-dalek` 2.1.1, `base64` 0.22.1.
+Dependencies added in this phase (verified against crates.io before use, per PRD §0): `serde_json_canonicalizer` 0.4.1, `sha2` 0.10.9, `ed25519-dalek` 2.1.1 (raised to 2.2.0 in Phase 1.4), `base64` 0.22.1.
+
+## AGT spike (Phase 1.4)
+
+`hydra-policy` now wraps the pinned Microsoft AGT engine (`agentmesh = "=4.0.0"`, `serde_yaml` 0.9 — both isolated to this crate per §3.1) behind a fail-closed adapter (`hydra_policy::AgtAdapter`). The spike verified the real 4.0.0 API against its pinned source and rewrote PRD §2/§4.3 accordingly: the provisional types from the pre-spike draft (`AgtToolsContext`, `VerificationResult`, `signed_attestation`, …) do not exist in 4.0.0. What exists — and what the adapter uses — is:
+
+- **Load**: `PolicyEngine::load_from_yaml` / `load_from_file` returning `Result<_, PolicyError>`; invalid YAML/schema and missing files are hard errors (fail-closed-on-invalid / fail-closed-on-missing).
+- **Evaluate**: infallible `evaluate(action, Option<&HashMap<String, serde_yaml::Value>>) -> PolicyDecision::{Allow, Deny(String), RequiresApproval(String), RateLimited}`. The adapter maps these to Hydra `Decision::{Allow, Deny, NeedsApproval}` (rate-limited → deny with retry reason).
+- **Fail-open hazard, guarded**: the raw engine allows everything when no profile is loaded (and allows actions no rule matches). The adapter denies on the unloaded engine (`agt_not_loaded`); the registry check in `hydra-core` (§4.6 step 1) handles unregistered action types before AGT runs.
+
+Proven by 11 integration tests in `crates/hydra-policy/tests/agt_spike.rs` (full-profile load, allow/deny/approval mapping, case-sensitive context conditions, invalid/missing fail-closed, unloaded deny, rate-limit mapping). Phase 2.2 builds the full `evaluate_agt` integration on this adapter; the `hydra.yaml` config loader and Hydra rules engine are Phase 2.1/2.3.
+
+> Architecture note (PRD §2): AGT acts as the first capability gate for action-type allow/deny/requires-approval. Hydra's own rule and cap engine enforces field predicates, minor-unit amounts, and rolling spend limits. An allow from AGT never overrides a Hydra deny. (Also stated in `README.md` per PRD §2 — this is that statement.)
 
 ## License
 

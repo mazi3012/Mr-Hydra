@@ -21,7 +21,7 @@ panic = "unwind"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.81" # raised from 1.70 in Phase 1.4: agentmesh 4.0.0 pins ed25519-dalek =2.2.0, which requires rust 1.81
 license = "FSL-1.1-ALv2"
 authors = ["Mazidur Rahman"]
 repository = "https://github.com/mazi3012/Mr-Hydra"
