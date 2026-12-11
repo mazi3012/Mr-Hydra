@@ -1,0 +1,21 @@
+[package]
+name = "hydra-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The `hydra` CLI binary: init, check, test, serve, approve, resolve, kill, log (PRD sections 2.4, 3.3, 4.12)"
+
+[[bin]]
+name = "hydra"
+path = "src/main.rs"
+
+[dependencies]
+hydra-core = { path = "../hydra-core" }
+hydra-policy = { path = "../hydra-policy" }
+hydra-store = { path = "../hydra-store" }
+hydra-runtime = { path = "../hydra-runtime" }
+hydra-server = { path = "../hydra-server" }
+# Phase 2.4 adds clap and tokio per PRD section 3.2.

@@ -1,0 +1,15 @@
+[package]
+name = "hydra-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Intent/result executor, in-process connectors (mock, http_webhook), spawn_guard supervision, static YAML workflows and LLM loop (PRD sections 5.1-7.3)"
+
+[dependencies]
+hydra-core = { path = "../hydra-core" }
+hydra-policy = { path = "../hydra-policy" }
+hydra-store = { path = "../hydra-store" }
+# Phase 4/5 adds tokio, futures, async-trait, reqwest (rustls) per PRD section 3.2.

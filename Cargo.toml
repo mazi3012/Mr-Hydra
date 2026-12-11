@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hydra-core",
+    "crates/hydra-policy",
+    "crates/hydra-store",
+    "crates/hydra-runtime",
+    "crates/hydra-server",
+    "crates/hydra-cli",
+]
+
+# Workspace-wide settings (PRD section 3.2).
+# panic = "unwind" is required so the Phase 6 spawn_guard can catch worker
+# panics with FutureExt::catch_unwind() instead of aborting the process.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "FSL-1.1-ALv2"
+authors = ["Mazidur Rahman"]
+repository = "https://github.com/mazi3012/Mr-Hydra"
+description = "Mr Hydra — single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions (Microsoft AGT + Hydra Stateful Runtime)"
