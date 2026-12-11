@@ -1,0 +1,13 @@
+[package]
+name = "hydra-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SQLite WAL event store, single writer, hash chaining, Ed25519-signed events, atomic head_path checkpoint, deterministic replay, cap reservations (PRD sections 3.1-3.3)"
+
+[dependencies]
+hydra-core = { path = "../hydra-core" }
+# Phase 3 adds rusqlite (bundled) and fs4 per PRD section 3.2.

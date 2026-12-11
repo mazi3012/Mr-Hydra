@@ -1,0 +1,16 @@
+[package]
+name = "hydra-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Axum HTTP API, agent/admin bearer-token auth, embedded read-only dashboard (PRD sections 4.1-4.4, 8.1-8.2)"
+
+[dependencies]
+hydra-core = { path = "../hydra-core" }
+hydra-policy = { path = "../hydra-policy" }
+hydra-store = { path = "../hydra-store" }
+hydra-runtime = { path = "../hydra-runtime" }
+# Phase 4 adds axum and tokio per PRD section 3.2.

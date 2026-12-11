@@ -1,0 +1,16 @@
+[package]
+name = "hydra-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "hydra.yaml config loader, action schema registry, Microsoft AGT adapter, Hydra rules engine, rule_set_hash (PRD sections 2.1-2.3)"
+
+[dependencies]
+hydra-core = { path = "../hydra-core" }
+# Phase 1.4 (AGT spike) adds agentmesh = "=4.0.0" here ONLY, plus
+# serde_yaml = "0.9" — this is the only crate allowed to import either
+# (PRD section 3.1 boundary rule; decision 0002). No dependency is declared
+# until the spike verifies the AGT API against pinned source.
