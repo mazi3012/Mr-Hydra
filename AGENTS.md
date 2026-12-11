@@ -42,3 +42,37 @@ These rules apply to every agent working in this repository.
 
 - Before fixing a bug or error, check `docs/troubleshooting.md` and search LTM history (`ltm_search` or `python3 ltm/bin/ltm.py search "<keyword>"`), following `.agents/skills/troubleshooting/SKILL.md`.
 - Record verified fixes in an LTM checkpoint and update `docs/troubleshooting.md` when an issue is novel and reusable.
+
+---
+
+<!-- BEGIN: Hydra build rules (merged from HYDRA_PRD.md §0 + §7, Phase 1.1) -->
+<!-- Source of truth for these rules is HYDRA_PRD.md; if this copy and the PRD conflict, stop and ask. -->
+
+## Hydra build rules (from `HYDRA_PRD.md` §0 + §7)
+
+These rules apply whenever building the Hydra engine (`hydra` binary), in addition to the repository rules above. They do not replace the LTM, branching, or GitHub-workflow rules in this file.
+
+### Rules for the Building Agent (PRD §0)
+
+- Read `HYDRA_PRD.md` entirely before writing any code.
+- Build one phase at a time. Do not start the next phase until the owner approves.
+- Each phase ends with: all required tests passing, `cargo clippy --all-targets --all-features -- -D warnings` clean, `cargo fmt --check` clean, an updated `README.md`, and a concise report of what was built and any uncertainties.
+- If the PRD is silent or contradicts itself, stop and ask. Do not invent behavior.
+- Never weaken, skip, or delete a test to make it pass.
+- Verify every library API against the pinned source (`Cargo.lock`) before using it.
+- **Fail closed:** any error on the decision, storage, or execution path means no side effect.
+
+### Prompt to Start Each Phase (PRD §7)
+
+> Read `HYDRA_PRD.md` completely before writing any code. Implement Phase `<N>` only, strictly following Section 0 and all invariants and tests (Txx–Tyy) required for this phase.
+>
+> Before finishing Phase `<N>`, verify:
+>
+> - Every new and existing test passes (`cargo test --all-features`).
+> - `cargo clippy --all-targets --all-features -- -D warnings` passes cleanly.
+> - `cargo fmt --check` passes cleanly.
+> - `README.md` is updated to reflect what now works.
+>
+> Stop after Phase `<N>`, report what was built and any uncertainties or AGT API findings, and wait for owner approval before starting Phase `<N+1>`.
+
+<!-- END: Hydra build rules -->
