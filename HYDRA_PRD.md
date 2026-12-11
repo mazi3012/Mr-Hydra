@@ -1,703 +1,614 @@
-# Hydra — v1 Engine PRD and Full Product PRD
+# Mr Hydra — v1 Build Contract & Full Product PRD
 
-Working name: Mr Hydra OS · Owner: Mazi · Status: Draft 1
+| Field | Value |
+|---|---|
+| Owner | Mazi |
+| Binary | `hydra` |
+| Language | Rust (edition 2021), single static binary |
+| Architecture | Microsoft AGT (`agentmesh = "=4.0.0"`) + Hydra Stateful Runtime |
+| Status | Canonical Build Contract — ready for Phase 1 sign-off |
+| Provisional sections | §2 (AGT facts) and §4.3 (AGT policy schema) are provisional until the Phase 1.4 spike verifies them against the pinned `agentmesh =4.0.0` source |
+| Key decisions | LTM checkpoint `chk_000005`: (1) pin `agentmesh =4.0.0`, `serde_yaml 0.9` isolated in `hydra-policy`; (2) external heads deferred to v1.5, v1 = in-process connectors + Phase 7 workflows + Phase 8 dashboard; (3) SQLite event store replaces a plain JSONL file |
 
-# PART 0 — Revised v1: Hydra umbrella CLI on Microsoft AGT
+---
 
-This part wins wherever it conflicts with Part 1 or Part 2. Part 1 stays as the original engine design and as a source of requirements.
+# PART 1 — v1 Build Contract: Mr Hydra Engine
 
-## 0.1 Decision
+## 0. Rules for the Building Agent
 
-Hydra v1 is one Python CLI, the umbrella, with an open head contract and one working head: the action gate built on Microsoft’s MIT-licensed Agent Governance Toolkit (AGT). Sandbox and package heads, including Pumpkin-Shell and SlopSeal, are left out of v1 on purpose. Their slots exist in the config and the CLI, so any head can be connected later without changing the core. Hydra writes no rule engine of its own.
+- Read this entire document before writing any code.
+- Build one phase at a time. Do not start the next phase until the owner approves.
+- Each phase ends with: all required tests passing, `cargo clippy --all-targets --all-features -- -D warnings` clean, `cargo fmt --check` clean, an updated `README.md`, and a concise report of what was built and any uncertainties.
+- If this document is silent or contradicts itself, stop and ask. Do not invent behavior.
+- Never weaken, skip, or delete a test to make it pass.
+- Verify every library API against the pinned source (`Cargo.lock`) before using it.
+- **Fail closed:** any error on the decision, storage, or execution path means no side effect.
 
-**One-liner:** one command line that gates risky agent actions with a policy engine, signs a log of every decision, and accepts new guard modules (heads) over an open contract.
+## 1. Product Overview
 
-## 0.2 Why this scope
+Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions. An agent proposes an action; Hydra validates it, evaluates it against Microsoft AGT (`agentmesh`) and Hydra's own business rules, commits a tamper-evident Ed25519-signed log entry, and only then executes the side effect.
 
-- A policy engine is already built, free, and maintained by Microsoft. Hydra wraps it and does not compete with it.
-- What Hydra adds in v1 is the open head contract, one policy file, and one signed log.
-- Which heads to connect (sandbox, packages, others) is decided after v1 exists and after talking to users.
-- Honest risk: an action gate alone is thin next to AGT. v1 is a foundation, not a launch. Go public once a second head is connected or users ask for it.
+**Problem:** AI agents can move money, mutate databases, and send emails. Without a deterministic gate, an agent can violate business limits, and a process crash mid-action can execute the same side effect twice.
 
-## 0.3 What happens to the Part 1 requirements
+**Primary User:** A developer building autonomous or semi-autonomous agents that perform real-world side effects.
 
-| Part 1 requirement | Fate in v1 | How |
-| --- | --- | --- |
-| Rule engine, CEL rules (FR-1 to FR-9) | Replaced | AGT policy engine (YAML, Rego, Cedar) behind one `evaluate(action, context)` function. FR-9 stays: nothing else imports AGT directly. |
-| Rule hardening (FR-25 to FR-32) | Verify, then fill gaps | Spike tests each one against AGT. Hydra adds only what AGT lacks (payload limit, integer money, template escaping, aggregate counters). |
-| Blackboard and in-memory state (FR-10 to FR-12, FR-33 to FR-39) | Replaced | One hash-chained, signed JSONL log shared by all heads. Redact before append (FR-39) and keep the hash chain. |
-| Workers, supervisor, idempotency (FR-13 to FR-17, FR-40 to FR-46, FR-49) | Deferred to v1.1 | Hydra gates actions from outside agents and does not run workflows in v1. |
-| Action-hash binding (FR-47) | Kept | The decision record stores the action hash. |
-| Trusted context (FR-48) | Kept | `context` comes only from `hydra.yaml` and CLI flags, never from agent output. |
-| Coarse deny reasons to the LLM (FR-50) | Kept | Agent-facing reasons omit thresholds; humans see the full reason in the log. |
-| Workflow runner and LLM adapter (FR-18 to FR-21) | Dropped | Not part of an umbrella firewall. |
-| Dashboard (FR-22 to FR-24) | Deferred | `hydra log` prints a unified timeline; a read-only page comes later. |
-| Failure-mode test matrix (6.9) | Kept | Rows 1 to 6 run in the spike; the log rows run for the shared log. |
+### 1.1 Goals
 
-## 0.4 Architecture
+| ID | Goal |
+|---|---|
+| G1 | Fast setup & check: `hydra init` followed by `hydra check` returns an explained decision in under 30 seconds |
+| G2 | Low evaluation latency: policy evaluation p99 under 5 ms, worst case under 50 ms (excluding disk fsync commit) |
+| G3 | Zero duplicate side effects: after a crash, no side effect runs twice. If safety cannot be proven automatically, execution halts visibly in `needs_reconciliation` |
+| G4 | Tamper-evident auditability: every enforced decision, intent, and result is recorded in an RFC 8785 (JCS) canonicalized, SHA-256 hash-chained, Ed25519-signed SQLite log with an external head checkpoint |
+| G5 | Portable single binary: compiles to one static binary for Linux (amd64, arm64) and macOS |
 
+### 1.2 Explicitly Not in v1
+
+- **External plugin heads (`hydra-head-<name>` binaries/processes) — deferred to v1.5.** v1 connectors run in-process only (`mock`, `http_webhook`); there is no head discovery, IPC contract, or head signing in v1 (see Part 2, v1.5 row).
+- Visual dashboard rule editor and interactive workflow canvas (v2 / v3.5). The v1 embedded dashboard (Phase 8) is read-only.
+- GOAP planner or Prolog engine (v3).
+- Multi-tenancy, clustering, SSO, billing (v2.5 / v4).
+- Multi-step rollback/compensation (v1 workflows allow at most one side-effecting step).
+- Windows binary support.
+- Fact-checking whether LLM-extracted values are factually true.
+
+### 1.3 Threat Model
+
+Hydra protects against a mistaken or prompt-injected agent that can only reach Hydra's HTTP API using an agent bearer token. It does **not** protect against a process with direct read/write OS access to Hydra's `data_dir`, signing keys, or connector credentials. Run the agent as a separate OS user or container/sandbox. Document this boundary explicitly in `README.md`.
+
+## 2. Facts About Microsoft AGT (`agentmesh`)
+
+> **Provisional until Phase 1.4.** Checked against source on 11 Dec 2026. The Phase 1.4 spike must re-verify every row below against the pinned `agentmesh = "=4.0.0"` source before Phase 2 builds on it. If any behavior differs, stop and report (Phase 1 exit gate).
+
+Pin `agentmesh = "=4.0.0"` in `Cargo.toml` and commit `Cargo.lock`. Do not depend on `git = ...#main`. Do not use `agent-governance 3.2.2`: that release line is superseded by `agentmesh 4.0.0` (verified on crates.io: `agentmesh 4.0.0` is the current Microsoft AGT Rust crate and depends on `serde_yaml = "0.9.34"`, `cedar-policy`, and `regorus`), so pinning the older `agent-governance 3.2.2` would freeze a superseded API. Because `agentmesh 4.0.0` pulls in `serde_yaml 0.9` (deprecated/unmaintained upstream since Mar 2024), `serde_yaml` is kept **strictly inside `hydra-policy`** (the only crate allowed to import `agentmesh` or `serde_yaml`, §3.1), with an exit plan if AGT moves off `serde_yaml`.
+
+| Verified AGT Behavior | Mandatory Hydra Requirement |
+|---|---|
+| Allows everything when no policy is loaded | Refuse to start if `agt_policy` is missing, empty, or invalid |
+| Any action not covered by a rule falls through to allow | Check Hydra's strict action registry before calling AGT |
+| Conditions support exact match or list membership only | Implement `gt`, `gte`, `lt`, `lte`, `ne`, and spend caps in Hydra |
+| Rate-limit counters live only in volatile memory | Do not rely on AGT rate-limit counters; use SQLite-backed caps |
+| Returns allow, deny, requires-approval, or rate-limited | Map `rate-limited` to deny |
+| Does not return the full list of all matched rules | Collect and return `matched_rules` from Hydra's own rules |
+
+**Architectural Consequence:** AGT acts as the first capability gate for action-type allow, deny, and requires-approval. Hydra's own rule and cap engine enforces field predicates, minor-unit amounts, and rolling spend limits. An allow from AGT never overrides a Hydra deny. State this clearly in `README.md`.
+
+## 3. Architecture & Workspace Layout
+
+```text
+agent -> HTTP API -> registry -> validate -> AGT gate -> Hydra rules -> caps
+                                                              |
+                                   signed event commit <------+
+                                                              |
+                                     deny | needs_approval | allow -> executor -> connector
 ```
-hydra CLI (Python)
-   |
-   +-- hydra.yaml (one policy file, one block per head)
-   |
-   +-- Core: head discovery, protocol, log writer, doctor
-   |
-   +-- Head: actions  --&gt; AGT policy engine (pinned version)   [built in v1]
-   +-- Head slots     --&gt; hydra-head-&lt;name&gt; executables        [later]
-   |
-   +-- Shared log: hash-chained, signed JSONL
+
+### 3.1 Repository Layout
+
+```text
+Mr-Hydra/
+├── Cargo.toml                  # Workspace manifest
+├── Cargo.lock                  # Committed lockfile
+├── AGENTS.md                   # Merge of Section 0 + Section 7 (Phase 1.1; must not overwrite existing LTM/branching rules)
+├── crates/
+│   ├── hydra-core/             # Domain types, strict parser, JCS canonical JSON, SHA-256, Ed25519
+│   ├── hydra-policy/           # Config loader, action registry, AGT adapter, Hydra rules, rule_set_hash
+│   ├── hydra-store/            # SQLite WAL store, single writer, replay, atomic cap reservations
+│   ├── hydra-runtime/          # Intent/result executor, connectors, spawn_guard supervisor, workflows
+│   ├── hydra-server/           # Axum HTTP API, auth middleware, read-only dashboard
+│   └── hydra-cli/              # `hydra` CLI binary (clap)
+├── ui/
+│   └── index.html              # Embedded single-file dashboard (include_str!)
+├── examples/                   # Starter configs, policies, tests, invoice workflow
+├── docs/                       # Threat model and architecture notes
+└── deploy/
+    └── Dockerfile              # Multi-arch static container build
 ```
 
-Rules for the design:
+**Boundary Rule:** Only `hydra-policy` may import `agentmesh` (and therefore `serde_yaml`). No other crate may depend on either.
 
-- Each head is a separate executable with its own tests. The core speaks the protocol and never imports a head.
-- A head that is not installed answers “not connected” and the CLI still works.
-- Pin the exact AGT version. It is a public preview and its APIs change.
-- Heads emit events. Only the core writes, chains, and signs the log, so a head cannot forge history.
-- The core is authoritative for trusted context and aggregate reservations. It passes both to a head for evaluation and serializes reservation plus decision logging; a head never owns shared counters or writes the log.
-- The core returns an allow decision only after its signed log append succeeds.
+### 3.2 Pinned Dependencies
 
-## 0.5 `hydra.yaml`
+`tokio`, `axum`, `clap`, `serde`, `serde_json`, `serde_yaml = "0.9"` (matches AGT 4.0.0 context types; isolated in `hydra-policy`), `rusqlite` (with `bundled` feature), `ed25519-dalek`, `sha2`, `serde_json_canonicalizer` (verified against RFC 8785 test vectors in Phase 1.3), `thiserror`, `tracing`, `futures`, `reqwest` (with `rustls`), `fs4`, `async-trait`. Keep `panic = "unwind"` in `Cargo.toml`.
 
-```yaml
-version: 1
-log:
-  path: ~/.local/share/hydra/log.jsonl
-signing:
-  # Generated once by `hydra init`; keep outside the repository and log.
-  key_dir: ~/.config/hydra/keys
-heads:
-  actions:
-    engine: agt
-    policy_dir: policies/
-    default: deny
-  # Later heads add their own block, for example:
-  # sandbox:  { ... }
-  # packages: { ... }
-```
+## 4. Data Contracts
 
-## 0.6 Commands
-
-| Command | Purpose |
-| --- | --- |
-| `hydra init` | Create `hydra.yaml` and three starter policies |
-| `hydra doctor` | List heads: installed, version, contract version, ready |
-| `hydra check &lt;action.json&gt;` | Evaluate one action; exit 0 allow, 1 deny, 2 error |
-| `hydra test &lt;tests.yaml&gt;` | Run policy test cases |
-| `hydra heads` | List discovered heads and their manifests |
-| `hydra head test &lt;name&gt;` | Run a head through the conformance test |
-| `hydra log [-f]` | Timeline of all events |
-| `hydra log verify` | Check the hash chain and signatures |
-
-## 0.7 Shared contracts
-
-A `spec/` folder holds the only things all heads depend on.
-
-**Event record**
-
-| Field | Meaning |
-| --- | --- |
-| `schema_version` | Version of this record format |
-| `seq`, `ts` | Order and timestamp |
-| `prev_hash`, `hash`, `signature` | Tamper evidence, added by the core |
-| `layer` | Free string naming the head’s layer, such as `action`, `package`, or `sandbox` |
-| `subject` | What was judged (action type, package, host) |
-| `action_hash` | Hash of the exact action judged |
-| `decision` | `allow`, `deny`, or `quarantine` |
-| `rule_id`, `reason` | Why, in full for humans |
-
-**Head interface:** defined in 0.13. Unknown fields in events are kept, never rejected.
-
-The core serializes the base event (all fields except `hash` and `signature`, including `prev_hash`) with RFC 8785 JSON Canonicalization Scheme (JCS), then computes `hash = SHA-256(canonical_base_event)`. The Ed25519 signature signs the 32 digest bytes. The JSONL record is the JCS serialization of the complete event followed by one newline. The first sequence is 1 with `prev_hash: null`; subsequent events refer to the prior event's lowercase SHA-256 hash. Verification checks sequence, previous hash, digest, signature, and trusted key ID. Unknown event fields are included in JCS and therefore covered by the hash.
-
-The core signs events with Ed25519. A signature contains the algorithm, a lowercase SHA-256 fingerprint of the raw public key as `key_id`, and the base64-encoded signature value. `hydra init` creates one per-install keypair in the per-user configuration directory; on POSIX, the directory is mode `0700` and the private key is mode `0600`. The private key is never stored in the repository or event log. The public-key fingerprint is shown at initialization and can be exported as a trust anchor. Signing commands fail visibly if the private key is missing or invalid; they never silently generate a replacement. Verification can use the public key independently of the private key. This protects against edits to the log when the public key is trusted separately, not against an attacker controlling the same user account. Key rotation and stronger key stores are later work.
-
-## 0.8 Spike (half a day, before anything else)
-
-1. Install a pinned AGT release and write three policies: payment limit, unknown vendor, dangerous shell command.
-2. Run these cases: missing field, unknown action type, int vs float amount, hostile vendor name, five split payments, two concurrent payments near a cap.
-3. Measure decision latency and read the shape of AGT’s audit output.
-4. Confirm the license text and pin the version.
-
-**Go:** most cases pass. Each failure becomes a Hydra add-on and part of the value.
-
-**No-go:** most cases fail. Fall back to a small YAML and CEL check behind the same `evaluate()` function.
-
-## 0.9 Build plan (about 8 days)
-
-| Days | Deliverable |
-| --- | --- |
-| 0 | Spike and go/no-go |
-| 1 | Repo, `hydra.yaml`, CLI skeleton, `doctor`, shared schemas |
-| 2 | Head contract: manifest, JSON-lines process protocol, discovery, `hydra heads`, example head and conformance test |
-| 3 | Hash-chained signed log, `log`, `log verify` |
-| 4–5 | Standalone actions head on AGT, starter policies, core-mediated atomic reservations, `check`, `test` |
-| 6 | Conformance test and a 20-line example head |
-| 7 | End-to-end demo, CI smoke test, README |
-
-## 0.10 Demo and acceptance
-
-1. `hydra init` creates the config and starter policies.
-2. `hydra check` denies a payment over the limit and prints the reason; exit code 1.
-3. `hydra check` allows a payment under the limit.
-4. The example head is placed on PATH; `hydra heads` lists it and `hydra head test` passes.
-5. `hydra log` shows all events in order, and `hydra log verify` passes.
-6. Editing one log line makes `verify` fail.
-
-## 0.11 Risks
-
-| Risk | Mitigation |
-| --- | --- |
-| AGT is a public preview and its APIs change | Pin the version; one `evaluate()` wrapper; swap path to CEL |
-| Hydra looks like a thin wrapper over AGT | Treat v1 as a foundation; launch only when a second head is connected or users ask |
-| Head contract is wrong for real heads | Wrap two real tools as heads before freezing contract 1 |
-| Python packaging friction | `pipx install hydra`; measure cold start |
-| Scope creep back into a platform | Deferred and dropped items stay out until real users ask |
-
-## 0.12 After v1
-
-1. Decide and connect the first extra heads. Candidates: a sandbox, a package guard, a secrets scanner, an MCP server allowlist, a git push gate.
-2. Crash-safe execution (intent/result protocol, idempotency keys) for the actions head.
-3. A read-only dashboard over the shared log.
-4. Ten developer interviews before any pricing work.
-
-## 0.13 Head contract
-
-A head is any executable that speaks this contract. The core never imports a head, so any language works.
-
-- **Discovery:** executables named `hydra-head-&lt;name&gt;` on PATH, or explicitly configured under `heads:` in `hydra.yaml`. The core invokes the executable directly, never through a shell.
-- **Manifest:** `hydra-head-&lt;name&gt; manifest` prints one JSON manifest to stdout with `name`, `version`, `contract: 1`, `layer`, `event_types`, and `config_keys`. A contract mismatch makes the head unavailable with a clear diagnostic.
-- **Process protocol:** the core starts the executable with no arguments and exchanges one JSON object per line over stdin/stdout. Each request has a unique string `id`; the head returns exactly one response with that same `id`. Stdout is protocol-only; diagnostics go to stderr. Requests are `start` (the head's config block), `status`, `check` (`action`, core-supplied trusted `context`, and `action_hash`), and `stop`. Responses are `status_result`, `decision` (including head-produced events), `stopped`, or `error`.
-- **Events:** a head emits unsigned event fields; the core supplies schema version, sequence, timestamp, previous hash, hash, and Ed25519 signature. A head cannot append or sign its own log entries.
-- **Config:** a head reads only its own block under `heads:`.
-- **Versioning:** the manifest declares `contract: 1`. The core refuses a mismatch with a clear message.
-- **Failure:** missing executables, crashes, timeouts, malformed JSON, invalid responses, and contract mismatches are reported as unavailable. Per-head failure behavior is configured in `hydra.yaml`; gating heads default to deny.
-- **Limits:** the core bounds message size and response time. It validates every response before using it. Unknown event fields are retained for forward compatibility.
-- **Conformance:** `hydra head test &lt;name&gt;` runs start, check, status, a malformed input, and a crash. A head must pass before it is listed.
-
-Example exchange (the core additionally sends trusted context and the approved action hash):
+### 4.1 Action Request (`POST /v1/actions`)
 
 ```json
-{"type":"check","id":"7","action":{"type":"payment.create","amount":50000},"context":{},"action_hash":"<core-computed digest>"}
-{"type":"decision","id":"7","decision":"deny","rule_id":"pay-limit","reason":"Over the 10,000 limit","events":[{"layer":"action","subject":"payment.create","decision":"deny","rule_id":"pay-limit","reason":"Over the 10,000 limit"}]}
+{
+  "request_id": "inv-8812-pay",
+  "type": "payment.create",
+  "params": {
+    "amount_minor": 500000,
+    "currency": "INR",
+    "vendor": "Acme"
+  }
+}
 ```
 
----
+- `request_id` is required, 1..=128 ASCII/URL-safe characters, supplied by caller for safe client retries.
+- Same `request_id` + identical `action_hash` returns the stored run/decision result. Same `request_id` + different `action_hash` returns HTTP 409 Conflict.
+- `action_hash = lowercase_hex(SHA-256(JCS({"type": ..., "params": ...})))`.
+- Maximum HTTP payload size: 64 KB (413 Payload Too Large above limit).
+- Reject unknown top-level fields, unregistered params fields, and duplicate JSON keys. Duplicate-key rejection requires a custom streaming parser pass before `serde_json` (serde silently keeps the last duplicate): the raw body is scanned token-by-token and any repeated object key at any nesting depth is a parse failure. This check runs before any hash is computed, so a duplicated key can never hide a second meaning of `amount_minor`.
+- Any field ending in `_minor` must be a non-negative integer (0..=2^53 − 1); floats and numeric strings are rejected.
+- Never pass secrets in `params`.
+- **Server-generated IDs:** `run_id` and `trace_id` are generated by Hydra (never accepted from the caller) using UUIDv7 (preferred; time-ordered, sortable) or ULID if UUIDv7 is unavailable in the pinned dependency set. They are returned in every decision response (§4.5). `request_id` remains caller-supplied.
+- **Vendor matching:** string comparisons against `context` lists (e.g. `approved_vendors`) are ASCII-trimmed and case-sensitive: leading/trailing ASCII whitespace is stripped, comparison is then exact byte equality. `Acme` ≠ `acme` ≠ ` Acme ` is matched only after trim, so `" Acme "` matches `Acme` but `"acme"` does not. Non-ASCII whitespace is not trimmed.
 
-# PART 1 — Original v1 design: Hydra Engine (reference)
-
-## 1. One-liner
-
-A policy firewall for AI agent actions. It blocks bad actions, explains why, and keeps a log. One Go binary, CLI-first.
-
-## 2. Problem
-
-Developers are giving AI agents access to money, databases, and email. Today nothing sits between the LLM’s proposed action and the real side effect. LLM chains also crash silently on timeouts and bad JSON. Existing tools (n8n, LangChain, LangGraph) orchestrate steps but don’t enforce business policy before execution.
-
-## 3. Goals and non-goals
-
-**Goals**
-
-- G1: Any dev can run `hydra check` and see allow or deny plus a human-readable reason in under 30 seconds.
-- G2: Rule checks complete in under 50 ms (target p99 under 5 ms for typical rule sets).
-- G3: A crashed worker restarts automatically and the run continues without losing session state.
-- G4: Every proposal, decision, and reason is stored in an append-only audit log.
-- G5: The architecture is clean enough that the dev community can read it, test it, and tear it apart.
-
-**Non-goals for v1**
-
-- No visual workflow builder, no editable canvas.
-- No GOAP planner, no Rust, no Prolog.
-- No clustering, no multi-tenancy, no billing, no SSO.
-- No claim of “hallucination-proof.” v1 enforces policy; it does not verify that extracted data is correct.
-- No dashboard rule editor.
-
-## 4. Target users
-
-- **Primary:** developers building agents that touch payments, databases, or outbound email.
-- **Secondary:** indie devs and researchers who want to experiment with agent safety.
-- **Not yet:** finance and ops people writing rules (v2).
-
-## 5. Core concepts
-
-- **Action:** a structured proposal from an agent, for example `{type: "payment.create", amount: 50000, vendor: "X"}`.
-- **Context:** facts the rules may need (approvals, allowlists, time, user role).
-- **Rule:** a named condition with an effect and a message.
-- **Decision:** `allow` or `deny`, with the matching rule id and reason.
-- **Blackboard:** in-memory shared state of facts and events, backed by an append-only SQLite event log.
-- **Worker:** a supervised goroutine that executes one workflow step.
-- **Supervisor:** restarts crashed workers with backoff.
-
-## 6. Functional requirements
-
-### 6.1 Rule engine (the core)
-
-- FR-1: Load rules from YAML files in a rules directory.
-- FR-2: Rule conditions are CEL expressions (`cel-go`) over `action` and `context`.
-- FR-3: Each rule has `id`, `applies_to` (action type or glob), `when`, `effect` (`deny` in v1; `allow` and `require_approval` reserved), and `message`.
-- FR-4: Messages support templating from action fields, for example `Vendor {{action.vendor}} is not approved`.
-- FR-5: Default policy is configurable: `default: allow` (blocklist style) or `default: deny` (allowlist style).
-- FR-6: Every decision returns `{decision, rule_id, reason, latency_us, trace_id}`.
-- FR-7: All matching deny rules are reported, not just the first. The primary reason is the first by priority.
-- FR-8: Rules are validated at load time. Invalid CEL or unknown fields fail loudly with file and line.
-- FR-9: The engine sits behind one interface: `Evaluate(action, context) -&gt; Decision`. No other package imports CEL directly.
-
-### 6.2 Blackboard and event log
-
-- FR-10: Facts are typed key-value entries with a timestamp and source.
-- FR-11: Every write appends an event to a SQLite log. State can be rebuilt by replaying the log.
-- FR-12: Subscribers (the web page, `hydra logs`) receive events in real time.
-
-### 6.3 Workers and supervision
-
-- FR-13: Each workflow step runs in its own goroutine with `recover()` at the boundary.
-- FR-14: The supervisor restarts a failed worker with jittered exponential backoff under a windowed restart limit (FR-43).
-- FR-15: Every side effect follows the intent/result protocol in FR-44, so a restart resumes rather than repeats.
-- FR-16: A crash in one worker must not affect other workers or drop the run.
-- FR-17: Side-effecting steps carry an idempotency key derived from run and step ids (FR-45), so a retry cannot double-execute.
-
-### 6.4 Workflow runner
-
-- FR-18: Workflows are static, typed step lists in YAML. Step types: `llm`, `propose_action`, `execute` (mock or HTTP), `wait_approval` (stub).
-- FR-19: An `llm` step uses a provider adapter (one real provider plus a built-in mock for offline runs).
-- FR-20: `propose_action` always passes through the rule engine. There is no code path from agent output to side effect that skips it.
-- FR-21: On deny, the reason is posted to the blackboard and made available to the next `llm` step so the agent can retry with a fix. Retries are hard-capped and the counter is persisted (FR-49).
-
-### 6.5 CLI
-
-One binary `hydra`, built with cobra.
-
-| Command | Purpose |
-| --- | --- |
-| `hydra serve` | Start the daemon, API, and live page (default `localhost:8080`) |
-| `hydra run &lt;workflow.yaml&gt;` | Run a workflow |
-| `hydra check &lt;action.json&gt;` | Evaluate one action against the rules; print decision and reason; exit code 0 allow, 1 deny, 2 error |
-| `hydra test &lt;tests.yaml&gt;` | Run rule test cases (action, context, expected decision) |
-| `hydra kill &lt;worker&gt;` | Crash a worker on purpose (demo and chaos testing) |
-| `hydra logs [-f]` | Tail blackboard events |
-| `hydra init` | Scaffold starter rules and an example workflow |
-
-`hydra check` and `hydra test` work standalone with no daemon, so the guardrail can be tried and used in CI by itself.
-
-### 6.6 Dashboard (read-only)
-
-- FR-22: A single embedded HTML page (`go:embed`), no framework, WebSocket-fed.
-- FR-23: Shows live events, current facts, workers and their restart counts, and the decision feed with reasons.
-- FR-24: Shows loaded rules (read-only).
-
-### 6.7 Hardening requirements (binding for v1)
-
-These close the gaps found in the architecture review. Where they conflict with an earlier requirement, these win.
-
-**Rule engine**
-
-- FR-25: Fail closed. A rule that errors (missing field, type mismatch, cost or timeout exceeded) counts as a deny and is reported as a rule error. This holds under both default policies.
-- FR-26: An action type missing from the action registry is denied, whatever the default policy. Every side-effecting type must be registered.
-- FR-27: Compile each rule once at load. Swap rule sets atomically; every decision records the rule-set hash.
-- FR-28: Enforce a CEL cost limit (cost tracking on), a per-evaluation deadline, and a maximum action payload size.
-- FR-29: Money is stored as integer minor units (paise, cents). Fields declared as money reject floats. Other numeric fields use cross-type comparison.
-- FR-30: Message templates are escaped and truncated to 200 characters. The dashboard renders reasons as text, never HTML. Strings that came from the LLM are marked untrusted when fed back to a model.
-- FR-31: Rules evaluate in a stable order (priority, then id). All matches are reported.
-- FR-32: Rules can read aggregate counters from context, such as payments\_today\_total. A counter is read and reserved atomically at decision time, so two concurrent payments cannot both pass a daily cap. The starter pack includes a window-total rule that catches payment splitting.
-
-**Blackboard and event log**
-
-- FR-33: One writer goroutine owns the log. Order is: append to SQLite and get the sequence number, then apply to memory. Memory never runs ahead of the log.
-- FR-34: SQLite runs in WAL mode with a busy timeout, through a pure-Go driver (`modernc.org/sqlite`) so the binary stays static and cross-compiles. Intent, decision, and result events use full sync; the cost is benchmarked, and durability is relaxed only for non-critical events.
-- FR-35: Events carry a schema version and their own timestamp. Apply is deterministic: no clock, randomness, or I/O. A snapshot is taken every N events (default 10,000).
-- FR-36: A write that touches several facts is one atomic batch event.
-- FR-37: Subscribers get bounded channels. A slow WebSocket client is dropped and never blocks the writer.
-- FR-38: Only the daemon opens the database, enforced by a file lock. `hydra check` and `hydra test` need no database; other commands go through the daemon.
-- FR-39: Secrets and PII are redacted before append. Each event stores the hash of the previous event for tamper evidence.
-
-**Supervisor and idempotency**
-
-- FR-40: Every goroutine starts through one `safego` helper that recovers panics. A lint rule bans raw `go` statements.
-- FR-41: The documented isolation guarantee is panic isolation. Fatal runtime errors (concurrent map writes, out of memory, stack overflow) kill the process; on restart the daemon resumes runs from the log. Risky tools can run as subprocesses.
-- FR-42: Every step has a context deadline. A hung worker is abandoned, not killed, so each attempt carries a fencing token (the attempt number). An effect checks its token is still current before it executes and again when it records the result.
-- FR-43: The restart limit is a window: at most N restarts in T seconds, with jittered exponential backoff, reset after healthy runtime. When it is exhausted, the run fails visibly and the step moves to a dead-letter list.
-- FR-44: Every side effect follows the intent/result protocol: (1) append intent with the action hash and idempotency key, (2) call the target with the key, (3) append the result. On resume, an intent with no result means the outcome is unknown. If the target supports idempotency keys, retry with the same key. If not, mark the step needs\_reconciliation and stop for a human. Never retry blindly.
-- FR-45: The idempotency key is a hash of run id and step id. It is never derived from LLM output or the attempt number.
-- FR-46: LLM step output is checkpointed once and replayed on resume. A completed LLM step is never called again.
-- FR-47: The execute step refuses any action whose hash differs from the hash the decision approved. Nothing between check and execute may alter the action.
-- FR-48: `context.*` comes only from trusted sources: config, approvals recorded by humans, and system counters. Facts posted by agents are provenance-tagged and unreachable from `context`, so an agent cannot approve its own action.
-- FR-49: Retry loops are capped by attempts and token budget per run. The counter is persisted in the log, so a crash does not reset it. A repeated identical action hash aborts the run.
-- FR-50: Deny reasons sent to the LLM are coarse (for example, "blocked by policy: payment limit") and omit exact thresholds. Humans see the full reason in the dashboard and log. A rule can set `llm_message` to override the default.
-
-### 6.8 Documented limits of v1
-
-- No compensation or rollback. A deny after earlier side effects does not undo them. The loader rejects workflows with more than one side-effecting step.
-- Panic isolation only, not OTP-grade process isolation.
-- Policy enforcement only. The engine does not check that values the LLM extracted are correct.
-- Aggregate counters and rate rules work on a single node only.
-- `needs_reconciliation` requires a human to resolve it with `hydra resolve &lt;run&gt;`.
-
-### 6.9 Failure-mode test matrix
-
-Every row is a required automated test and runs in CI.
-
-| Failure mode | Test |
-| --- | --- |
-| Rule errors on a missing field | Action without `amount`; expect deny with a rule error, under both defaults |
-| Unknown action type | Unregistered type is denied |
-| Int and float mismatch | `10000` and `10000.0` give the same decision |
-| Template injection | Vendor name with HTML and prompt text; reason is escaped and truncated |
-| Payment splitting | Five payments of 9,999; the window rule blocks the sixth |
-| Concurrent cap | Two parallel payments near the cap; only one passes |
-| Crash between log append and memory apply | Restart; in-memory state equals the log |
-| Crash after side effect, before result | No duplicate; needs\_reconciliation when the target lacks key support |
-| Panic in a child goroutine | Process survives; lint fails a raw `go` |
-| Hung worker | Deadline fires; the stale attempt cannot execute |
-| Restart storm | N+1 failures in the window; the run fails visibly |
-| LLM output differs on resume | Same key, no new LLM call |
-| Action tampering after check | Execute refuses the changed hash |
-| Agent self-approval | Agent posts approved=true; `context` is unchanged |
-| Retry loop | Repeated action aborts at the cap; the counter survives a crash |
-| Slow WebSocket client | Writer latency stays flat |
-| Replay determinism | Two replays produce an identical state hash |
-
-### 6.10 Build order
-
-1. Log-then-apply writer with hash chain, snapshots, and a replay test.
-2. Intent/result protocol with fencing tokens and the crash-after-effect test.
-3. Supervisor with windowed limits, `safego`, and deadlines.
-4. Rule engine with fail-closed behavior and the rule test matrix.
-5. Workflow runner, mock LLM, and retry caps.
-6. Dashboard and the demo.
-
-Effort rises from about 10 days to about 14 days; Section 12 reflects this.
-
-## 7. Rule file example
+### 4.2 Configuration (`hydra.yaml`)
 
 ```yaml
 version: 1
-default: allow
-rules:
-  - id: pay-over-10k
-    applies_to: payment.create
-    when: "action.amount &gt; 10000 &amp;&amp; !context.approved"
-    effect: deny
-    message: "Payments over $10,000 need approval."
+data_dir: ./.hydra
+head_path: ./.hydra/head.json
+listen: 127.0.0.1:8080
+agt_policy: policies/agt.yaml
+rules: policies/rules.yaml
 
-  - id: unknown-vendor
-    applies_to: payment.create
-    when: "!(action.vendor in context.approved_vendors)"
-    effect: deny
-    message: "Vendor {{action.vendor}} is not on the approved list."
+actions:
+  payment.create:
+    default: deny          # fallback when no Hydra rule matches
+    connector: ledger
+    params:
+      amount_minor: { type: integer, required: true }
+      currency: { type: string, required: true }
+      vendor: { type: string, required: true }
+
+connectors:
+  ledger:
+    kind: mock
+    idempotent: true
+
+context:
+  approved_vendors: [Acme, Globex]
 ```
 
-Test file:
+Unknown keys in `hydra.yaml` are a hard startup error.
+
+**Complete connector schemas** (unknown keys inside a connector block are likewise a hard startup error):
+
+| Connector `kind` | Required keys | Optional keys | Notes |
+|---|---|---|---|
+| `mock` | `kind`, `idempotent` (bool) | — | Appends to a local ledger file in `data_dir` |
+| `http_webhook` | `kind`, `idempotent` (bool), `url` (https URL), `secret_env` (env var name holding the bearer secret) | `timeout_secs` (default 10) | HTTP POST with `Idempotency-Key` header; redirects disabled; bearer secret loaded from the named env var at startup, never from YAML |
+| `llm` | `kind`, `idempotent` (bool) | `adapter` (default `mock`), `base_url`, `model`, `api_key_env`, `timeout_secs` (default 30) | LLM step adapter (§4.13). `adapter: mock` needs no URL/key. `adapter: openai_compatible` requires `base_url`, `model`, and `api_key_env` (env var name) |
+
+### 4.3 AGT Policy (`policies/agt.yaml`)
+
+> **Provisional until Phase 1.4.** The schema below is the contract Hydra codes against; the Phase 1.4 spike must verify it against the pinned `agentmesh =4.0.0` policy types. If the real schema differs, update this section and re-verify §2 before Phase 2.2 starts.
 
 ```yaml
-tests:
-  - name: big payment without approval is blocked
-    action: {type: payment.create, amount: 50000, vendor: Acme}
-    context: {approved: false, approved_vendors: [Acme]}
-    expect: deny
-    expect_rule: pay-over-10k
+version: "1.0"
+agent: hydra
+policies:
+  - name: action-gate
+    type: capability
+    allowed_actions: ["payment.create"]
+    denied_actions: ["shell:*"]
 ```
 
-## 8. Architecture
+### 4.4 Hydra Rules & Caps (`policies/rules.yaml`)
 
+```yaml
+version: 1
+rules:
+  - id: unknown-vendor
+    applies_to: payment.create
+    priority: 10
+    when:
+      all:
+        - { field: params.vendor, op: not_in, value_from: context.approved_vendors }
+    effect: deny
+    message: "Vendor {params.vendor} is not approved"
+    llm_message: "This vendor is not approved"
+
+  - id: large-payment
+    applies_to: payment.create
+    priority: 20
+    when:
+      all:
+        - { field: params.amount_minor, op: gt, value: 1000000 }
+    effect: require_approval
+    message: "Large payment needs approval"
+    llm_message: "Payment requires human approval"
+
+  - id: normal-payment
+    applies_to: payment.create
+    priority: 100
+    when:
+      all:
+        - { field: params.amount_minor, op: lte, value: 1000000 }
+    effect: allow
+    message: "Within limit"
+
+caps:
+  - id: daily-payments
+    applies_to: payment.create
+    sum: params.amount_minor
+    window: 24h
+    limit: 5000000
+    currency: INR
+    message: "Daily payment limit reached"
 ```
-CLI / HTTP / Unix socket
-        |
-   Workflow runner ---&gt; LLM adapter (real | mock)
-        |
-   Supervisor --&gt; Workers (goroutines + recover)
-        |
-   propose_action --&gt; Rule engine (CEL) --&gt; Decision
-        |                                      |
-   Blackboard (memory) &lt;--------- events ------+
-        |
-   SQLite event log        WebSocket --&gt; read-only page
+
+- Supported operators: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in` (no arbitrary expression language).
+- `when` supports `all` conjunction only (define separate rules for logical OR).
+- **Evaluation order and winner selection:** lower `priority` evaluates first; ties break deterministically by `id ASC`. Rules are evaluated in that order and the **first matching rule is the winner** (`rule_id` in the response). `matched_rules` still lists every rule whose `when` matched, in evaluation order, for auditability — but the decision effect is taken from the winner only, *except* that a `deny` winner is absolute: if any evaluated rule matched with effect `deny`, the decision is `deny` regardless of priority (see §4.6). Priority therefore controls which `reason`/`llm_reason` is reported and whether `allow` vs `require_approval` wins when no deny matches; it never lets a low-priority `allow` override a `deny`.
+- **`llm_reason` fallback:** `llm_message` is optional on a rule. When the winning rule omits `llm_message`, `llm_reason` falls back to the safe constant `"Blocked by policy"` for deny/require-approval decisions (or `"Allowed"` for allow). Operator-supplied `llm_message` text is sanitized per §4.6 and must never contain numeric thresholds.
+- **Caps are currency-scoped:** a cap with `currency: INR` only sums reservations for actions whose `params.currency` equals that value (exact, case-sensitive after ASCII trim per §4.1). Amounts in different currencies are never summed together. A cap without a `currency` key applies only to currencies not covered by any currency-scoped cap for the same `applies_to`/`sum` pair — v1 starter configs must always set `currency`.
+- **Cap windows are rolling:** `window: 24h` means the trailing 24 hours from the evaluation instant (`now − 24h < ts <= now`), computed from RFC 3339 UTC event timestamps — never calendar days, never local time. All stored timestamps (`events.ts`, `reservations.ts`) are RFC 3339 UTC strings (e.g. `2026-12-11T18:19:18Z`), so rolling sums are lexicographically and temporally comparable.
+
+### 4.5 Decision Response
+
+```json
+{
+  "decision": "allow",
+  "rule_id": "normal-payment",
+  "matched_rules": ["normal-payment"],
+  "reason": "Within limit",
+  "llm_reason": "Allowed",
+  "action_hash": "<hex>",
+  "rule_set_hash": "<hex>",
+  "latency_us": 420,
+  "trace_id": "<id>",
+  "run_id": "<id>",
+  "dry_run": false
+}
 ```
 
-Repo layout:
+`decision` is one of `allow`, `deny`, or `needs_approval`. `run_id`/`trace_id` are server-generated UUIDv7 (or ULID fallback) per §4.1.
 
+### 4.6 Deterministic Evaluation Order
+
+1. Unregistered `action.type` -> deny (`rule_id: "unknown_action"`).
+2. Schema, type, duplicate-key, or size failure -> deny (`rule_id: "invalid_action"`). This includes a missing `required: true` param (e.g. missing `amount_minor` when §4.2 marks it required) and a float/string in a `_minor` field.
+3. AGT capability gate -> deny or rate-limited maps immediately to deny; requires-approval is recorded.
+4. Evaluate all matching Hydra rules in (`priority ASC`, `id ASC`) order. Precedence: any deny -> deny; else any require_approval (from AGT or Hydra) -> needs_approval; else any allow -> allow; else use the action's `default`. The reported `rule_id` is the first matching rule in evaluation order (§4.4 winner selection).
+5. If not denied, check every applicable cap; exceeding any cap -> deny.
+6. Any missing field referenced by a rule, type mismatch, timeout, or internal error -> deny (`rule_id: "rule_error"`). Note the split: a missing *required* param fails step 2 (`invalid_action`) before rules run; `rule_error` covers a missing *optional* field that a rule's `when` references, and any runtime evaluation fault.
+7. Sanitization: strip control characters, HTML-escape rendered `message`, truncate to 200 characters. `llm_reason` must never include numeric thresholds or cap limits; when the winner omits `llm_message`, use the §4.4 safe fallback.
+
+### 4.7 Spend Caps & Atomic Reservations
+
+- Inside the single SQLite writer transaction, Hydra sums active reservations within the rolling window (§4.4) for the cap's currency scope and inserts a new reservation if within limit.
+- Reservation states: `held`, `committed`, `released`. `pending_approval` and unknown execution outcomes remain `held` and continue counting against the window (§4.9 defines when they release).
+- Reservations transition to `released` only on explicit human rejection, approval expiry, or confirmed execution failure (§4.9).
+- **`hydra check` is stateless:** it evaluates registry + AGT gate + Hydra rules + caps *statically* (a cap is evaluated against the action's own amount only, assuming an empty window), writes no log entry, and creates no reservation. Live SQLite cap reservations are consulted **only** when `hydra check --db <path>` is passed (or the daemon path `POST /v1/actions` is used); without `--db`, `check` never reads the store and its cap verdict is advisory. This is stated in `hydra check --help`.
+
+### 4.8 SQLite Event Log, Signing & Checkpoint
+
+```sql
+CREATE TABLE events (
+  seq INTEGER PRIMARY KEY,
+  body TEXT NOT NULL,
+  hash TEXT NOT NULL UNIQUE,
+  signature TEXT NOT NULL
+);
+
+CREATE TABLE payloads (
+  hash TEXT PRIMARY KEY,
+  body BLOB NOT NULL
+);
+
+CREATE TABLE runs (
+  run_id TEXT PRIMARY KEY,
+  request_id TEXT UNIQUE,
+  state TEXT NOT NULL,
+  attempt INTEGER NOT NULL
+);
+
+CREATE TABLE reservations (
+  run_id TEXT,
+  cap_id TEXT,
+  amount INTEGER,
+  currency TEXT NOT NULL DEFAULT '',
+  ts TEXT,
+  state TEXT,
+  PRIMARY KEY (run_id, cap_id)
+);
 ```
-hydra/
-  cmd/hydra/            main, cobra commands
-  internal/rules/       rule loading, CEL eval, Evaluate()
-  internal/blackboard/  state, events, SQLite log
-  internal/supervisor/  worker lifecycle, backoff
-  internal/workflow/    YAML runner, step types
-  internal/llm/         provider adapter, mock
-  internal/server/      HTTP, WebSocket, embedded UI
-  ui/                   single HTML page
-  examples/             invoice workflow, starter rules
-  deploy/               Dockerfile, multi-arch build
-  LICENSE  COMMERCIAL-LICENSE.md  CLA.md  README.md
+
+- `events` is the sole source of truth; `runs` and `reservations` are deterministically rebuildable from events. The `payloads` table is **not** a second source of truth: it stores the exact raw canonical action bytes keyed by `payload_hash`, written in the **same SQLite transaction** as the event that references it, so a payload can never exist without its event (or vice versa). Replay reads payloads through that same transaction boundary.
+- **Canonical event body fields:** `schema_version`, `seq`, `ts`, `prev_hash`, `kind`, `run_id`, `step_id`, `action_hash`, `payload_hash`, `rule_set_hash`, `decision`, `rule_id`, `reason`, `data`.
+  - `schema_version` is the integer `1` for all v1 events.
+  - `seq` is a monotonically increasing integer assigned by the single writer, starting at `1`.
+  - `ts` is an RFC 3339 UTC timestamp string (e.g. `2026-12-11T18:19:18Z`); all timestamps in the store use this format.
+  - `prev_hash` is `null` for the genesis event (`seq = 1`); for every later event it is the previous event's `hash`.
+  - `payload_hash = lowercase_hex(SHA-256(raw_canonical_bytes))`, where `raw_canonical_bytes` is the JCS canonicalization of `{"type": ..., "params": ...}` — the same bytes whose SHA-256 is `action_hash` (§4.1). `payload_hash` is therefore always equal to `action_hash` for action payloads; the column exists so non-action payloads (e.g. workflow step inputs) can be hashed the same way. It is `null` for events that carry no payload.
+  - `step_id` is `null` for non-workflow runs.
+  - `hash = lowercase_hex(SHA-256(JCS(body)))`; `signature = base64(Ed25519_sign(32_digest_bytes))`.
+- SQLite runs in WAL mode with `synchronous = FULL`, one writer task, and an exclusive `fs4` file lock on `data_dir`. Commit to SQLite first, then update in-memory state; never return a decision before commit succeeds.
+- After each commit, atomically update `head_path` with a signed `{seq, hash}` checkpoint. `hydra log verify` fails if the checkpointed event is missing or mismatched (detecting log tail truncation).
+- Raw payloads reside in `payloads` (DB file permissions `0600`) for exact replay; redact sensitive fields in logs, HTTP responses, and dashboard output.
+- Replay is strictly pure (zero wall-clock reads, RNG, or external I/O) — expiry and sweep outcomes are events in the log (§4.9), never recomputed from the clock during replay.
+
+**Event kinds and `data` schemas (complete — replay must be 100% self-contained from `events` + `payloads`).** Every field listed is present in `data` for that kind unless marked optional; unlisted fields must not appear.
+
+| `kind` | Emitted when | `data` fields |
+|---|---|---|
+| `action_received` | `POST /v1/actions` (or workflow `propose_action`) accepted for evaluation | `request_id`, `action_type`, `payload_hash` |
+| `decision_recorded` | Evaluation completes (§4.6 order) | `decision` (`allow` \| `deny` \| `needs_approval`), `rule_id`, `matched_rules`, `reason`, `llm_reason`, `rule_set_hash`, `latency_us` |
+| `reservation_held` | Cap reservation created in the writer transaction (§4.7) | `cap_id`, `amount`, `currency`, `window`, `limit` |
+| `reservation_committed` | Execution succeeded; reservation locked in | `cap_id` |
+| `reservation_released` | Rejection, expiry, or confirmed failure releases the hold | `cap_id`, `reason` (`rejected` \| `expired` \| `execution_failed`) |
+| `approval_requested` | Decision is `needs_approval` | `expires_at` (RFC 3339 UTC), `requested_by` |
+| `approval_granted` | Admin approves with matching `action_hash` (§4.9) | `action_hash`, `approver` |
+| `approval_rejected` | Admin rejects (§4.9) | `approver`, `note` |
+| `approval_expired` | Lazy sweep or daemon tick passes `expires_at` (§4.9) | `expired_at` |
+| `intent_recorded` | Executor commits intent before calling the connector | `attempt`, `idempotency_key`, `action_hash` |
+| `result_recorded` | Connector outcome committed | `attempt`, `outcome` (`succeeded` \| `failed` \| `unknown`), `detail`, `idempotency_key` |
+| `run_state_changed` | Any `runs.state` transition not covered above | `from_state`, `to_state` |
+| `workflow_step_recorded` | Workflow step completes/checkpoints (§4.13) | `step_id`, `step_type`, `output_hash`, `token_usage` |
+| `worker_failed` | `spawn_guard` catches a panic or deadline (§4.9) | `worker`, `attempt`, `error`, `failure_count_60s` |
+| `chaos_injected` | `hydra kill` accepted under `--chaos` (§4.12) | `worker`, `mode` (`panic` \| `crash`) |
+
+> `kind` and `data` are closed sets in v1: adding a kind or field requires a `schema_version` bump. Replay that encounters an unknown `kind` must fail closed (`hydra log verify` reports it) rather than skipping the event.
+
+### 4.9 Run States & Execution Protocol
+
+Run states: `denied`, `pending_approval`, `approved`, `executing`, `succeeded`, `failed`, `needs_reconciliation`, `dead_letter`.
+
+**State-transition table (complete — any transition not listed is illegal and must be rejected):**
+
+| From | Trigger | To | Events emitted | Reservation effect |
+|---|---|---|---|---|
+| *(new)* | Decision `deny` | `denied` | `action_received`, `decision_recorded` | none created |
+| *(new)* | Decision `needs_approval` | `pending_approval` | `action_received`, `decision_recorded`, `reservation_held`, `approval_requested` | `held` |
+| *(new)* | Decision `allow` | `executing` | `action_received`, `decision_recorded`, `reservation_held`, `intent_recorded` | `held` |
+| `pending_approval` | Admin approve with matching `action_hash` | `approved` | `approval_granted` | stays `held` |
+| `approved` | Executor picks up run | `executing` | `intent_recorded` | stays `held` |
+| `executing` | Connector success | `succeeded` | `result_recorded`, `reservation_committed` | `committed` |
+| `executing` | Connector confirmed failure | `failed` | `result_recorded`, `reservation_released` | `released` (`execution_failed`) |
+| `executing` | Unknown outcome / crash after intent | `needs_reconciliation` | `result_recorded` (`outcome: unknown`) or `run_state_changed` | stays `held` |
+| `needs_reconciliation` | Admin resolve `succeeded` | `succeeded` | `run_state_changed`, `reservation_committed` | `committed` |
+| `needs_reconciliation` | Admin resolve `failed` | `failed` | `run_state_changed`, `reservation_released` | `released` (`execution_failed`) |
+| `pending_approval` | Admin reject | `denied` | `approval_rejected`, `reservation_released` | `released` (`rejected`) |
+| `pending_approval` | Approval expiry swept | `failed` | `approval_expired`, `reservation_released` | `released` (`expired`) |
+| `executing` | Retry budget exhausted (5 failures / 60 s, §4.9 supervision) | `dead_letter` | `worker_failed`, `run_state_changed` | `released` (`execution_failed`) |
+| `needs_reconciliation` | Retry budget exhausted | `dead_letter` | `worker_failed`, `run_state_changed` | stays `held` (operator must still resolve) |
+
+- **Direct allow goes straight to `executing`** (never through `approved`); `approved` is reachable only from `pending_approval` via admin approval. Approval is never implicit: an `allow` decision needs no human, a `needs_approval` decision always waits.
+- **`attempt` starts at 1** on the first `intent_recorded` and increments by 1 on each retry. The current attempt number is stored on the run and in every intent/result/worker event; a result may commit only while its `attempt` is still the run's current attempt (attempt fencing, T17).
+- **Approval expiry:** default **24 h** from `approval_requested` (`expires_in` on a workflow `wait_approval` step overrides it, §4.13). Expiry is applied by a **lazy sweep on read** (any read of a `pending_approval` run first commits `approval_expired` + release if `now > expires_at`) **and on daemon tick** (a periodic sweeper task committing the same events). Because the sweep commits events to the log, replay stays pure (§4.8): replay never re-derives expiry from the clock.
+- `succeeded` resolution commits the reservation; `failed` resolution releases it. Approval (grant) does **not** change the reservation — it stays `held` until a terminal outcome.
+
+**Execution steps:**
+
+1. Re-verify stored payload SHA-256 equals the approved `action_hash`.
+2. Commit an intent event containing `idempotency_key = SHA-256(run_id + ":" + step_id)` and current `attempt`.
+3. Verify `attempt` is still current, then invoke `Connector::execute(&action, &key)`.
+4. Verify `attempt` is still current, then commit the result event.
+
+**Crash / timeout recovery:** an intent without a matching result (or a connector timeout) is treated as `Unknown`. Retry with the same `idempotency_key` only if `connector.idempotent() == true`; otherwise transition the run to `needs_reconciliation`.
+
+**Supervision:** a panicking or hung worker is caught by `spawn_guard` (§4.9 / Phase 6). Each failure emits `worker_failed` with a rolling 60 s failure count; at **5 failures within 60 s** the run transitions to `dead_letter`. Step deadlines abandon hung workers cleanly (the underlying future is dropped; its late result, if any, fails the attempt fence and is discarded).
+
+### 4.10 Connector Interface
+
+```rust
+#[async_trait]
+pub trait Connector: Send + Sync {
+    fn idempotent(&self) -> bool;
+    async fn execute(&self, action: &Action, key: &str) -> Outcome;
+}
+
+pub enum Outcome {
+    Success(serde_json::Value),
+    Failed(String),
+    Unknown(String),
+}
 ```
 
-## 9. Non-functional requirements
+v1 ships two built-in in-process connectors: `mock` (appends to a local ledger file) and `http_webhook` (HTTP POST with `Idempotency-Key` header, bearer secret loaded from env var per §4.2, redirects disabled). **No external `hydra-head-<name>` processes exist in v1** — heads are deferred to v1.5 (§1.2).
+
+### 4.11 HTTP API
+
+`hydra init` generates two distinct bearer tokens: an agent token and an admin token. The agent token is forbidden (403) from approval, resolution, workflow start, and raw event endpoints.
+
+**Token storage and transport:** tokens are stored in `<data_dir>/tokens.json` (mode `0600`, directory `0700`), loaded at startup and by admin CLIs. The provisioning CLI reads the admin token from `HYDRA_TOKEN` env var if set, else from `<data_dir>/tokens.json`. Tokens are sent as `Authorization: Bearer <token>`. Because tokens are bearer credentials over plaintext HTTP, the daemon binds loopback-only by default (`127.0.0.1:8080`, §4.2 `listen`): startup prints a loud warning if `listen` is non-loopback, and refuses to start a non-loopback bind unless `--allow-insecure-listen` is explicitly passed. TLS termination is out of scope for v1 (put Hydra behind a TLS reverse proxy).
 
-- **Performance:** rule evaluation under 50 ms worst case, published benchmark with real numbers on a stated machine.
-- **Reliability:** chaos tests kill random workers, including between the side effect and its result record. The run must complete with no duplicate effect, or stop in a visible needs\_reconciliation state.
-- **Install:** `docker run` works first try with no API key (mock mode). Single static binary for linux/amd64, linux/arm64, darwin, and windows.
-- **Determinism:** same action and context always yields the same decision.
-- **Safety of the engine itself:** CEL expressions run with a cost limit and timeout so a bad rule cannot hang the engine.
-- **Footprint:** idle memory under 50 MB.
+| Method & Path | Required Token | Purpose |
+|---|---|---|
+| `POST /v1/actions` | agent | Evaluate action, persist decision, and execute if allow |
+| `GET /v1/runs/{run_id}` | agent or admin | Query current run state and metadata |
+| `POST /v1/runs/{run_id}/approval` | admin | Approve or reject (`{approve: bool, action_hash: string}`) |
+| `POST /v1/runs/{run_id}/resolve` | admin | Resolve `needs_reconciliation` (`{outcome: "succeeded"\|"failed", note: string}`) |
+| `POST /v1/workflows` | admin | Start a workflow run |
+| `GET /v1/events?after={seq}` | admin | Stream/fetch redacted audit events |
+| `POST /v1/chaos/kill` | admin | Chaos: inject worker panic/crash (enabled only when `serve --chaos` is active; §4.12) |
 
-## 10. Demo (the acceptance test)
+**`GET /v1/events` contract:** `after` is a required non-negative integer cursor (400 if missing/malformed). `limit` is optional (default 100, max 1000). Without `Accept: text/event-stream`, returns `200` JSON `{"events": [...], "next_after": <seq>}` (empty array when caught up). With `Accept: text/event-stream`, returns an SSE stream of `data: <event json>\n\n` frames, replaying from `after` then following live commits until disconnect. Events are always redacted (no raw payloads, no secrets).
 
-1. `hydra run invoice.yaml` starts the flow in mock mode.
-2. The LLM proposes a $50,000 payment.
-3. The engine blocks it and posts “Payments over $10,000 need approval.”
-4. The agent replans with an approval request or a lower amount, and the second proposal passes.
-5. `hydra kill` crashes the payment worker mid-run. The kill lands between the payment call and its result record. On restart the run finds an intent with no result, then either confirms through the idempotency key or stops in needs\_reconciliation. It never pays twice.
-6. The dashboard shows all of it live, and the audit log contains every step.
+**Status codes:** `200` decided (including policy deny), `400` malformed request, `401` missing/invalid token, `403` forbidden token role, `404` run not found, `409` `request_id` payload conflict **or** illegal state transition (e.g. approving a run not in `pending_approval`, resolving a run not in `needs_reconciliation`), `413` payload > 64 KB, `503` store unavailable.
 
-Recorded as a 60-second GIF for the README.
+**Mismatch responses:** approve with a non-matching `action_hash` -> `409 {"error": "action_hash_mismatch"}` and no state change. Approve/reject/resolve on an unknown `run_id` -> `404`. Agent token on any admin endpoint -> `403`.
 
-## 11. Testing
+### 4.12 CLI Commands (`hydra`)
 
-- Unit tests for rule parsing, evaluation, templating, and error cases.
-- Table-driven tests from `hydra test` files.
-- Supervisor tests: panic, timeout, repeated failure, max-restart limit.
-- Idempotency test: crash between side effect and checkpoint.
-- Benchmark suite for rule evaluation with 10, 100, and 1,000 rules.
-- End-to-end test of the demo flow in CI.
+| Command | Behavior |
+|---|---|
+| `hydra init` | Generate Ed25519 keypair, agent/admin tokens, `hydra.yaml`, and starter policies (never overwrites existing files) |
+| `hydra check <action.json>` | Stateless dry-run (no daemon, no log write, no cap reservation; caps evaluated statically unless `--db <path>` is passed, §4.7). Exit 0 allow, 1 deny, 2 error, 3 needs approval |
+| `hydra test <tests.yaml>` | Execute deterministic policy test cases; non-zero exit on any failure |
+| `hydra serve [--chaos]` | Start HTTP daemon, single-writer store, and embedded dashboard |
+| `hydra approve <run_id> --hash <action_hash>` | Record human approval; `--hash` is **required** and must match the stored `action_hash`, else exit non-zero (`action_hash_mismatch`) with no state change |
+| `hydra reject <run_id> [--note <text>]` | Record human rejection (releases the cap reservation) |
+| `hydra resolve <run_id> --outcome <succeeded\|failed> --note <text>` | Manually settle a `needs_reconciliation` run; both flags required |
+| `hydra run <workflow.yaml>` | Submit a workflow to the daemon |
+| `hydra log [-f]` / `hydra log verify` | Tail redacted events or verify full hash chain, signatures, and `head_path` |
+| `hydra kill <worker>` | Inject worker panic/crash (enabled only when `serve --chaos` is active) |
 
-## 12. Milestones (about 14 days)
+**Admin CLI token source:** `hydra approve`, `hydra reject`, `hydra resolve`, `hydra run`, and `hydra kill` read the admin token from the `HYDRA_TOKEN` env var if set, else from `<data_dir>/tokens.json` (§4.11). Missing/unreadable token file -> exit 2 with instructions, never a silent no-op.
 
-| Days | Deliverable |
-| --- | --- |
-| 1–3 | Log-then-apply writer, hash-chained SQLite log, snapshots, replay test |
-| 4–5 | Intent/result protocol, fencing tokens, crash-after-effect test |
-| 6–7 | Supervisor: windowed restarts, safego, deadlines |
-| 8–9 | CEL rule engine (fail-closed), starter rules, `check` and `test`, rule test matrix |
-| 10–11 | Workflow runner, LLM adapter, mock mode, retry caps |
-| 12 | Live page and kill-worker demo |
-| 13–14 | Full failure-mode suite, benchmark, README, GIF, Docker build |
+**`hydra kill` channel:** when serving with `--chaos`, the daemon exposes the internal admin-only endpoint `POST /v1/chaos/kill` with body `{"worker": "<name>", "mode": "panic"\|"crash"}`; `hydra kill <worker>` POSTs there (default mode `panic`). Without `--chaos` the endpoint returns `404` and the CLI exits non-zero. A successful injection commits a `chaos_injected` event (§4.8) before the worker is faulted. This endpoint and the CLI flag are test/chaos tooling only — never enable `--chaos` in production.
 
-## 13. Success metrics
+### 4.13 Workflow File (`invoice.yaml`)
 
-- Works on a stranger’s machine in under 5 minutes.
-- Benchmark published, p99 under 50 ms.
-- Launch week: 200+ GitHub stars, 20+ people running it, 5+ substantive architecture critiques.
-- At least 3 devs or small teams willing to talk about using it on a real agent (design-partner candidates).
+```yaml
+version: 1
+name: invoice-pay
+limits:
+  max_attempts: 3
+  max_tokens: 8000
+steps:
+  - id: extract
+    type: llm
+    prompt_file: prompts/extract.txt
+    input_file: samples/invoice.txt
+  - id: propose
+    type: propose_action
+    action_type: payment.create
+    from: extract
+  - id: approval
+    type: wait_approval
+    expires_in: 24h
+  - id: pay
+    type: execute
+    from: propose
+```
 
-## 14. Risks
+Rules:
 
-| Risk | Mitigation |
-| --- | --- |
-| Scope creep into a platform | Hard non-goals list; anything not in Section 6 waits |
-| Rules too hard to write | Starter templates, `hydra test`, clear error messages |
-| Crash recovery double-executes side effects | Intent/result protocol, idempotency keys, needs\_reconciliation state |
-| Overclaiming | Say “policy-enforced agent actions,” never “hallucination-proof” |
-| Licensing mistakes | Lawyer review of FSL-1.1 and CLA before any paid offer |
+- `wait_approval` passes immediately when the decision is `allow`. On `deny`, the workflow aborts (the run ends `denied`/`failed` and no execute step runs). On expiry (step `expires_in` or the 24 h default, §4.9), the workflow aborts the same way. A repeated identical `action_hash` after a deny aborts immediately — the LLM must not be re-prompted into a retry loop.
+- LLM outputs are untrusted and can never populate `context`. Supported LLM adapters: `mock` and one OpenAI-compatible HTTP endpoint configured in `hydra.yaml` (§4.2 `llm` connector schema).
+- **Path confinement:** `prompt_file` and `input_file` must be relative paths resolved under the workflow file's directory. Absolute paths, `..` traversal escaping that directory, and symlinks resolving outside it are rejected at parse time. The resolved canonical path must stay within the workflow directory subtree.
+- **`max_tokens` accounting:** `max_tokens` is charged per LLM step from the provider-reported usage when the adapter exposes it. When the provider does not report usage (or for the `mock` adapter), fall back to `ceil(byte_len / 4)` over the step's combined prompt + input + output bytes. Token usage is persisted in `workflow_step_recorded` events (§4.8) so limits survive restart (T22); exceeding `max_tokens` aborts the workflow before the next step.
+- `max_attempts` bounds step retries and is persisted with the run; `attempt` numbering follows §4.9 (starts at 1).
 
-## 15. Licensing and launch
+## 5. Phased Build Plan
 
-- License: FSL-1.1 (source-visible, no competing-product use, converts to open source after 2 years). PolyForm Noncommercial is rejected because it blocks companies from even trialing internally, and companies are the buyers. Lawyer review before charging.
-- CLA required for external PRs, enforced by a bot.
-- Launch: Show HN and r/golang, framed as “experimental, tear the architecture apart,” with the questions “Where does this break?” and “What would you not trust it with?”
+### Phase 1: Foundation
 
-## 16. Open questions
+- **1.1** Initialize Cargo workspace, CI checks (`fmt`, `clippy -D warnings`, `test`), `AGENTS.md`, and `LICENSE` (including Microsoft AGT MIT attribution). **Merge** Section 0 + Section 7 into `AGENTS.md` **without overwriting** the existing LTM and branching rules already in that file (append a clearly delimited Hydra build-rules section; if a rule conflicts, stop and ask).
+- **1.2** Implement core domain types and strict JSON/minor-unit parser in `hydra-core` (including duplicate-key rejection per §4.1).
+- **1.3** Implement RFC 8785 JCS canonicalization, SHA-256 hashing, and Ed25519 signing/verification verified against official RFC 8785 test vectors.
+- **1.4** AGT Spike: add integration tests proving every row in Section 2 against `agentmesh = "=4.0.0"`, and verifying the §4.3 policy schema.
 
-- Which LLM provider is the first real adapter?
-- Unix socket or localhost HTTP for CLI-to-daemon calls?
-- Should `require_approval` ship in v1 as a stub with a manual `hydra approve` command?
-- Rule message language: English only in v1?
+**Exit Gate:** All Phase 1 tests pass. If any Section 2 / §4.3 AGT behavior or schema differs from pinned source, stop and report before proceeding.
 
----
+### Phase 2: Policy Engine
 
-# PART 2 — Full Product PRD: Hydra Platform
-
-## 1. Vision
-
-Become the trusted control layer between AI agents and the real world. Agents propose, Hydra verifies, executes safely, and records everything. Over time, grow from a policy firewall into a self-healing automation platform with planning, a live canvas, and a managed cloud.
-
-## 2. Problem and solution
-
-**Problem:** agent builders fail in production because LLM chains are fragile, burn tokens guessing next steps, crash silently on API timeouts, and perform unsafe or policy-violating actions.
-
-**Solution:** a runtime where specialist agents collaborate on a shared blackboard, a fast planner picks cheap action paths before calling an LLM, a rule engine verifies every side effect, supervised workers heal themselves, and a live canvas lets humans watch and steer.
-
-**Honest positioning:** Hydra enforces policy and recovers from failure. It reduces risk; it does not guarantee the LLM’s extractions are correct. Accuracy checks (cross-validation, confidence thresholds, human review) are added as modules, not promised as magic.
-
-## 3. Users and personas
-
-| Persona | Need | Entry point |
-| --- | --- | --- |
-| Agent developer | Stop agents from doing something stupid | CLI and rules in git |
-| Finance/ops lead | Own the policy without code | Dashboard rule builder |
-| Platform/security engineer | Audit, access control, compliance | Cloud, SSO, audit export |
-| Indie dev / researcher | Experiment locally | Self-host, free |
-| Startup CTO | Production agents with a safety story | Managed cloud |
-
-## 4. Product pillars
-
-1. **Guardrails:** policy enforcement with explainable decisions.
-2. **Resilience:** panic-isolated, supervised, recoverable execution.
-3. **Shared state:** a blackboard that agents and humans both read and write.
-4. **Planning:** cheap deterministic planning before expensive LLM calls.
-5. **Visibility and control:** a live view, then a live editing canvas.
-6. **Governance:** audit, approvals, permissions, team workflows.
-
-## 5. Release roadmap
-
-| Release | Theme | Contents | Gate to start |
-| --- | --- | --- | --- |
-| **v1** | Engine | Everything in Part 1 | Now |
-| **v1.5** | Integration | HTTP API, Python and TypeScript SDKs (`hydra.check()`), webhook actions, LangGraph and OpenAI-tools adapters, `require_approval` with CLI approvals, rule packs v0 | Launch feedback, 100+ stars |
-| **v2** | Teams | Dashboard rule builder (form-based), dry-run against past logs, rule versioning and review, Postgres backend, basic RBAC, Slack/email approval notifications | 3 design partners using v1.x |
-| **v2.5** | Cloud | Managed multi-tenant cloud, workspaces, API keys, usage metering, billing, audit export | Partners ask for hosted |
-| **v3** | Planning | GOAP planner (Go or Rust module), action library with preconditions and effects, plan explanations on the board | Proof that DAG workflows are limiting |
-| **v3.5** | Live canvas | Visual workflow view, pause, inspect, and edit running workflows, live object inspector | Demand from non-dev users |
-| **v4** | Enterprise | SSO/SAML, SCIM, fine-grained permissions, data residency, on-prem license, SOC 2 path, multi-node clustering | Enterprise pipeline |
-
-Each release is gated on real demand. If a gate isn’t met, we deepen the previous release instead of building ahead.
-
-## 6. Detailed requirements by module
-
-### 6.1 Guardrail engine (grows from v1)
-
-- Rule effects: `deny`, `allow`, `require_approval`, `redact`, `rate_limit`.
-- Rule scopes: global, per workspace, per workflow, per agent.
-- Rule packs: curated rules per vertical (invoices, refunds, outbound email, database writes, PII handling), versioned and sold or bundled by tier.
-- Dry-run mode: evaluate a draft rule against historical logged actions before activation.
-- Change control: draft, review, approve, activate, roll back. Every change is audited.
-- Optional LLM-assisted rule drafting; a human must review and test it. An LLM never activates a rule.
-- Engine swap path: the `Evaluate` interface allows a Rust or Rego backend later without changing callers.
-
-### 6.2 Blackboard
-
-- Typed facts, goals, files, and status entries with provenance (who wrote it, when, from what).
-- In-memory reactive state with durable log; Postgres in v2.
-- Subscriptions and filters; per-workspace isolation in cloud.
-- Fact retention and redaction policies.
-
-### 6.3 Runtime and workers
-
-- Supervisor trees with restart strategies, backoff, and circuit breakers per tool.
-- Timeouts, retries with idempotency keys, dead-letter queue for poisoned steps.
-- Tool connectors: HTTP, Stripe-style payments (sandbox first), email, Slack, SQL, Google Sheets.
-- Durable execution: resume after full process restart from the event log.
-- v4: multi-node clustering with work distribution and state replication.
-- Option to delegate durable execution to Temporal if building our own proves a distraction.
-
-### 6.4 Planner (v3)
-
-- GOAP engine: actions defined with preconditions, effects, and costs; A\* finds the cheapest path to a goal state.
-- Planning target: under 10 ms for typical graphs, no LLM tokens.
-- LLM invoked only for comprehension or generation steps within the plan.
-- Replanning on rule denial or step failure.
-- Plan visualizer showing why each path was chosen.
-- Only built if v1–v2 usage shows static workflows are the bottleneck.
-
-### 6.5 Live canvas (v3.5)
-
-- Nodes for goals, steps, agents, rules, and facts; edges for data and control flow.
-- Pause, resume, inspect, and edit a running workflow. Edits are versioned and applied at safe boundaries.
-- Time-travel view over the event log.
-- Stack: React with WebSockets, or Phoenix-style server-driven UI if the runtime changes.
-
-### 6.6 Governance and audit
-
-- Immutable audit log: proposals, decisions, reasons, approvers, rule versions.
-- Export to JSON, CSV, and SIEM destinations.
-- Roles: viewer, operator, rule author, approver, admin.
-- Approval workflows with expiry and escalation.
-
-### 6.7 SDKs and integrations
-
-- SDKs: Python, TypeScript, Go.
-- Framework adapters: LangGraph, OpenAI Agents SDK, Claude tool use, n8n node.
-- Embeddable guardrail library (candidate for a Rust crate or WASM module if partners need in-process checks).
-
-## 7. System architecture (target)
-
-- **Edge/API layer:** REST and WebSocket API, auth, rate limits.
-- **Control plane:** workflow registry, rule registry, workspace and user management, billing.
-- **Data plane:** runtime, supervisors, workers, planner, rule engine.
-- **State:** in-memory blackboard, event log in SQLite (self-host) or Postgres (cloud), object storage for files.
-- **Observability:** structured logs, metrics, traces per run, decision latency histograms.
-- **Deployment:** single container for self-host; Kubernetes for cloud with stateless data-plane nodes.
-
-## 8. Technology decisions
-
-| Area | v1 decision | Revisit when |
-| --- | --- | --- |
-| Language | Go only | Profiling shows a hot spot, or partners need embedding (then Rust module) |
-| Rule language | CEL via `cel-go` | Users ask for Rego/Cedar compatibility |
-| State | SQLite | Multi-user or cloud (Postgres) |
-| UI | Single embedded HTML page | Canvas phase (React) |
-| Planner | None (static DAG) | v3 |
-| Clustering | None | v4 |
-
-Elixir/OTP remains the best-in-class option for supervision and clustering; it is rejected for v1 on time-to-demo and learning-cost grounds, not on merit.
-
-## 9. Business model
-
-- **Free (source-available, FSL-1.1):** self-host, all core features, personal and internal use that doesn’t compete with Hydra.
-- **Commercial license:** companies embedding Hydra in a competing or resold product.
-- **Managed Cloud (paid):** hosted runtime, team workspaces, audit retention, SSO, SLAs.
-- **Rule packs and support:** vertical rule packs, onboarding, priority support.
-
-Indicative tiers (to be validated with design partners):
-
-| Tier | For | Includes |
-| --- | --- | --- |
-| Free | Devs, researchers | Self-host, community support |
-| Team | Startups | Cloud, workspaces, audit log, approvals, usage limits |
-| Business | Finance/ops teams | RBAC, rule builder, dry-run, longer retention, support |
-| Enterprise | Large orgs | SSO/SCIM, on-prem license, data residency, SLA, SOC 2 reports |
-
-Pricing metrics under consideration: decisions per month, seats, retained audit days. Final pricing comes from partner interviews, not guesses.
-
-## 10. Go-to-market
-
-1. **Developer launch:** Show HN, r/golang, agent-builder communities, one strong demo GIF.
-2. **Design partners:** recruit 3 from launch feedback; build for their real rules.
-3. **Content:** “Why your agent shouldn’t pay invoices unchecked,” benchmark posts, rule recipes.
-4. **Vertical wedge:** pick one (invoice/payment approvals) and win it before widening.
-5. **Integrations as distribution:** SDKs and adapters for the frameworks developers already use.
-6. **Paid motion:** convert design partners to Team or Business tier on cloud launch.
-
-## 11. Repository and licensing structure
-
-- **Public monorepo (FSL-1.1):** `core/` (runtime, blackboard, rules, later planner), `cli/`, `ui/`, `connectors/`, `sdk/`, `deploy/`, plus `LICENSE`, `COMMERCIAL-LICENSE.md`, `CLA.md`.
-- **Private cloud repo:** imports public core; adds billing, multi-tenancy, SSO, audit export, team permissions.
-- **CI:** unit and rule tests, chaos tests, benchmarks, CLA bot, multi-arch Docker builds.
-- **Security:** responsible disclosure policy, dependency scanning, signed releases.
-
-## 12. Security and compliance
-
-- Secrets never written to the blackboard or logs; connector credentials stored encrypted.
-- Tenant isolation at the data and process level in cloud.
-- Rule engine sandboxed with cost limits.
-- Audit log tamper-evident (hash chaining).
-- Path to SOC 2 starting at v2.5; GDPR tooling for retention and deletion.
-
-## 13. Success metrics
-
-| Stage | Metric |
-| --- | --- |
-| v1 | Stars, successful first runs, quality of architecture critiques |
-| v1.5 | SDK installs, `hydra check` calls in CI, number of integrations used |
-| v2 | 3 design partners in production, rules authored by non-devs |
-| v2.5 | First paying customers, monthly decisions processed, retention |
-| v3+ | Plan-cost savings vs LLM-only baseline, canvas weekly active users |
-
-## 14. Key risks
-
-| Risk | Mitigation |
-| --- | --- |
-| Becoming a generic platform vs Temporal, n8n, LangGraph | Stay positioned as the guardrail layer; integrate, don’t replace |
-| Rules are hard for customers to write | Templates, packs, form builder, dry-run, LLM drafts reviewed by humans |
-| Overpromising safety | Honest claims; document what rules can and cannot catch |
-| Solo-founder bandwidth | Strict release gates, small scope, use Temporal for durability if needed |
-| Licensing friction | FSL-1.1, lawyer review, clear commercial terms |
-| Incumbents add policy features | Move fast on vertical rule packs, audit depth, and developer experience |
-| GOAP modeling burden | Only build if usage proves DAGs insufficient |
-
-## 15. Open questions for the full product
-
-- Which vertical first: invoices, refunds, outbound email, or database writes?
-- Cloud on own infrastructure or a hyperscaler marketplace?
-- When does Rust enter: embeddable library, or never?
-- Pricing metric: decisions, seats, or retention?
-- Legal review of liability: Hydra blocks policy violations but does not guarantee outcomes.
+- **2.1** Implement `hydra.yaml` strict config loader and action schema registry (§4.2 complete connector schemas).
+- **2.2** Wrap `agentmesh` behind `PolicyEngine::evaluate(action, context) -> Decision`.
+- **2.3** Implement Hydra rules, static cap evaluation, HTML/length message sanitization, `llm_reason` fallback (§4.4), and `rule_set_hash` (computed over config + AGT policy + rules).
+- **2.4** Implement `hydra init`, `hydra check` (stateless per §4.7), and `hydra test`.
+
+**Exit Gate:** T01–T05 (+T24) pass and a new user gets an explained decision in under 30 seconds.
+
+### Phase 3: Signed Log & Replay
+
+- **3.1** Create SQLite schema (WAL, `synchronous = FULL`), single writer task, and `fs4` directory lock.
+- **3.2** Implement SHA-256 hash chaining, Ed25519 event signatures, and atomic `head_path` checkpointing.
+- **3.3** Implement pure deterministic state replay, `hydra log [-f]`, and `hydra log verify`.
+
+**Exit Gate:** T06–T08 pass.
+
+### Phase 4: Daemon, Caps & Approvals
+
+- **4.1** Implement Axum HTTP API with agent and admin bearer token auth (§4.11 token storage/transport, loopback warning, `/v1/chaos/kill`).
+- **4.2** Implement `request_id` idempotency/conflict (409) handling.
+- **4.3** Implement transactional cap checking (rolling 24 h, currency-scoped) and held / committed / released reservations.
+- **4.4** Implement approve, reject, and approval expiry transitions (§4.9 state table; lazy sweep + daemon tick).
+
+**Exit Gate:** T09–T13 pass (no side-effect execution yet).
+
+### Phase 5: Safe Execution
+
+- **5.1** Implement `Connector` trait, `mock` ledger connector, and `http_webhook` connector.
+- **5.2** Implement intent -> execute -> result protocol with attempt fencing tokens and `action_hash` verification.
+- **5.3** Implement crash startup recovery and `hydra resolve`.
+- **5.4** Add deterministic failpoints behind a test-only Cargo feature (`failpoints`) to simulate crashes mid-execution.
+
+**Exit Gate:** T14–T17 pass via real process termination tests.
+
+### Phase 6: Supervision
+
+- **6.1** Implement `spawn_guard` wrapping spawned futures in `FutureExt::catch_unwind()`.
+- **6.2** Implement step deadlines, jittered exponential backoff, windowed restart limits (5 restarts per 60 s), and `dead_letter` transition.
+- **6.3** Implement `hydra kill <worker>` gated behind `serve --chaos` (§4.12 chaos endpoint).
+
+**Exit Gate:** T18–T20 pass.
+
+### Phase 7: Workflows & LLM Loop
+
+- **7.1** Implement static YAML workflow parser and runner (`llm`, `propose_action`, `wait_approval`, `execute`) with §4.13 path confinement and token accounting.
+- **7.2** Implement `mock` LLM adapter and OpenAI-compatible HTTP adapter.
+- **7.3** Checkpoint LLM step outputs once for crash replay; enforce `max_attempts`, `max_tokens`, and immediate abort on repeated identical `action_hash` after a deny.
+
+**Exit Gate:** T21–T22 pass and `examples/invoice.yaml` runs end-to-end.
+
+### Phase 8: Dashboard
+
+- **8.1** Embed `ui/index.html` (`include_str!`) showing live runs, decisions, and log verification status.
+- **8.2** Prompt for admin token in-memory only and render all dynamic fields via DOM `textContent` (zero `innerHTML`).
+
+**Exit Gate:** T23 passes.
+
+### Phase 9: Hardening & Release
+
+- **9.1** Publish criterion benchmarks proving G2 (p99 < 5 ms, max < 50 ms).
+- **9.2** Fuzz action JSON and YAML config parsers.
+- **9.3** Finalize `README.md`, threat model docs, quickstart guide, and terminal demo recording.
+- **9.4** Build release binaries (linux/amd64, linux/arm64, macos) and `deploy/Dockerfile`.
+
+**Exit Gate:** All required tests (T01–T24) pass in CI and a clean environment completes the quickstart.
+
+## 6. Required Invariant Tests (T01–T24)
+
+| ID | Required Invariant |
+|---|---|
+| T01 | Missing required `amount_minor` (§4.2 `required: true`) is denied as `invalid_action` (§4.6 step 2), even when the action default is allow |
+| T02 | Unregistered `action.type` is denied (`unknown_action`) |
+| T03 | Float `10000.50` is rejected at parse time; integer `1000050` succeeds |
+| T04 | Hostile HTML/prompt vendor string is escaped, truncated to 200 chars, and excluded from `llm_reason` |
+| T05 | Missing or malformed `agt.yaml` or `rules.yaml` aborts daemon startup |
+| T06 | Crash between SQLite commit and in-memory update replays to identical state |
+| T07 | Editing any byte of event body, hash, or signature fails `hydra log verify` |
+| T08 | Deleting the final SQLite event row fails `hydra log verify` against `head_path` |
+| T09 | Five payments of `999_900` succeed; the sixth is denied by the 5,000,000 rolling 24 h INR-scoped cap (§4.4/§4.7) |
+| T10 | Two concurrent payments near the cap produce exactly one allow and one deny |
+| T11 | Retrying identical `request_id` + payload creates no new reservation; changed payload returns 409 |
+| T12 | Agent token receives 403 on approval endpoints; `approved: true` in params has zero effect |
+| T13 | Human rejection or approval expiry transitions cap reservation to `released` |
+| T14 | Crash after side effect on an `idempotent: true` connector produces exactly one ledger entry |
+| T15 | Crash after side effect on an `idempotent: false` connector halts in `needs_reconciliation` |
+| T16 | Mutating stored payload after approval fails `action_hash` check before execute runs |
+| T17 | Timed-out attempt 1 cannot commit a result after attempt 2 has started |
+| T18 | A panicking worker task is caught by `spawn_guard` without crashing the daemon |
+| T19 | Exceeding 5 failures in 60 s transitions the run to `dead_letter` |
+| T20 | A hung worker exceeds its deadline and is abandoned cleanly |
+| T21 | Resuming a crashed workflow replays checkpointed LLM output without re-calling the LLM |
+| T22 | Persisted attempt and token limits survive a daemon restart |
+| T23 | Dashboard renders hostile strings safely as plain text (`textContent`) |
+| T24 | A rule referencing a missing *optional* field is denied as `rule_error` (§4.6 step 6) — distinct from T01's required-field `invalid_action` |
+
+## 7. Prompt to Start Each Phase
+
+> Read `HYDRA_PRD.md` completely before writing any code. Implement Phase `<N>` only, strictly following Section 0 and all invariants and tests (Txx–Tyy) required for this phase.
+>
+> Before finishing Phase `<N>`, verify:
+>
+> - Every new and existing test passes (`cargo test --all-features`).
+> - `cargo clippy --all-targets --all-features -- -D warnings` passes cleanly.
+> - `cargo fmt --check` passes cleanly.
+> - `README.md` is updated to reflect what now works.
+>
+> Stop after Phase `<N>`, report what was built and any uncertainties or AGT API findings, and wait for owner approval before starting Phase `<N+1>`.
+
+# PART 2 — Full Product Roadmap (v1.5 – v4)
+
+| Release | Theme | Scope | Gate to Start |
+|---|---|---|---|
+| v1.5 | Ecosystem & Open Heads | Python/TypeScript/Go SDKs, LangGraph & MCP adapters, plugin head contract (`hydra-head-<name>`), webhook approval notifications | v1 launch + 100+ GitHub stars |
+| v2 | Teams & Policy UI | Form-based dashboard rule builder, dry-run against historical logs, rule versioning & review, Postgres backend, RBAC | 3 design partners using v1.x |
+| v2.5 | Managed Cloud | Multi-tenant hosted workspaces, API keys, usage metering, billing, SIEM audit export | Design partners request hosted cloud |
+| v3 | GOAP Planning | Deterministic A* GOAP planner in Rust (<10 ms, zero LLM tokens for planning), automatic replanning on policy denial | Static YAML workflows prove limiting |
+| v3.5 | Live Canvas | Real-time interactive workflow canvas (pause, inspect, live-edit running state, time-travel log replay) | Demand from non-developer operators |
+| v4 | Enterprise | SSO/SAML, SCIM, multi-node clustering, data residency, on-prem commercial license, SOC 2 | Enterprise pipeline |
+
+**Licensing & Commercial Model**
+
+- *Public Repository (FSL-1.1):* Source-visible, free for personal and internal business use; prohibits competing hosted or resold offerings; converts to permissive open source after 2 years. External contributions require a signed CLA.
+- *Paid Offerings:* Managed Cloud (Team, Business, Enterprise tiers), vertical policy packs (invoices, refunds, outbound email, DB writes), and commercial OEM licenses.
