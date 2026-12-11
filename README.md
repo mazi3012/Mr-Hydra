@@ -2,7 +2,7 @@
 
 Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions: an agent proposes an action, Hydra validates and evaluates it (Microsoft AGT + Hydra business rules), commits a tamper-evident signed log entry, and only then executes the side effect.
 
-> **Status:** Phase 1.1 scaffolding in progress (this branch adds the Cargo workspace skeleton + CI only; no engine features yet — Phase 1.2 core types/parser is next). The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
+> **Status:** Phase 1.1 (workspace skeleton + CI + LICENSE) merged via PR #11. Phase 1.2 (this branch) adds core domain types and the strict JSON/minor-unit parser in `hydra-core` — no daemon, policy engine, or store yet. The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
 >
 > **Threat boundary (PRD §1.3):** Hydra protects against a mistaken or prompt-injected agent that can only reach its HTTP API with an agent token. It does **not** protect against a process with direct OS read/write access to `data_dir`, signing keys, or connector credentials — run the agent as a separate OS user or container/sandbox.
 
@@ -19,7 +19,7 @@ Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtim
 
 ## Building
 
-Phase 1.1 (this branch) initializes the Cargo workspace skeleton and CI only — no engine features yet; Phase 1.2 (core types + strict parser) is next. See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
+Phase 1.1 initialized the Cargo workspace skeleton and CI. Phase 1.2 (this branch) implements the core domain types and strict parser in `hydra-core` — **no engine features beyond parsing yet**; JCS/hashing/signing lands in Phase 1.3. See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
 
 Workspace layout (PRD §3.1): `crates/hydra-core`, `crates/hydra-policy`, `crates/hydra-store`, `crates/hydra-runtime`, `crates/hydra-server`, `crates/hydra-cli` (produces the `hydra` binary). Only `hydra-policy` may depend on `agentmesh`/`serde_yaml` (§3.1 boundary rule); external dependencies are added per phase after API verification (Phase 1.4 adds `agentmesh = "=4.0.0"`).
 
@@ -32,6 +32,19 @@ cargo test --all-features
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same three commands on every push to `main` and every pull request.
+
+## Core types & strict parser (Phase 1.2)
+
+All untrusted action JSON enters through `hydra_core::parse_action_request` (PRD §4.1, §4.6 step 2):
+
+- **64 KiB payload cap** enforced before any parsing (`MAX_PAYLOAD_BYTES`; HTTP layer maps overflow to 413).
+- **Duplicate-key rejection**: a std-only streaming scanner (`check_duplicate_keys`) rejects any repeated object key at any nesting depth — including keys that collide only after escape decoding (`"a"` vs `"\u0061"`) — *before* `serde_json` sees the body (serde silently keeps the last duplicate, which could hide a second meaning of `amount_minor`). The scanner never panics on malformed input and caps nesting at 128.
+- **Shape**: top level must be an object with exactly `request_id`, `type`, `params`; `params` must be an object; `request_id` is 1–128 ASCII URL-safe characters.
+- **Minor units**: every field ending in `_minor` (any depth) must be a non-negative integer `0..=2^53 − 1` (`MinorUnit`); floats like `10000.50`/`5.0`/`1e3`, numeric strings, negatives, and over-max values are parse failures (T03).
+- **Schema** (when a registry is supplied): unregistered params, missing `required` params (T01), and declared-type mismatches are rejected. Unregistered action *types* parse shape-only — §4.6 step 1 denies them as `unknown_action` before schema checks.
+- Domain types: `ActionRequest`, `RequestId`, `MinorUnit`, `Decision` (`allow`/`deny`/`needs_approval`), `RunState` (§4.9), `ParamKind`/`ParamSpec`/`ActionSchema`/`ActionRegistry` (§4.2 shapes; the `hydra.yaml` loader that populates them lands in Phase 2.1).
+
+Dependencies added in this phase (verified against crates.io before use, per PRD §0): `serde` 1.0.230 (derive), `serde_json` 1.0.157, `thiserror` 2.0.21.
 
 ## License
 

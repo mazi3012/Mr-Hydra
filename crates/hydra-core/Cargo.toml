@@ -9,5 +9,8 @@ repository.workspace = true
 description = "Domain types, strict JSON parser, RFC 8785 JCS canonicalization, SHA-256 hashing, Ed25519 signing (PRD sections 1.2, 1.3)"
 
 [dependencies]
-# Phase 1.2 adds serde / serde_json / thiserror (strict parser + domain types).
-# Phase 1.3 adds sha2 / ed25519-dalek / serde_json_canonicalizer.
+# Phase 1.2 (strict parser + domain types). Phase 1.3 adds sha2 /
+# ed25519-dalek / serde_json_canonicalizer.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
