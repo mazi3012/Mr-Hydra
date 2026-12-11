@@ -6,3 +6,12 @@ __pycache__/
 .ruff_cache/
 build/
 dist/
+
+# --- ltm-power ---
+ltm/store/*.jsonl
+ltm/runtime/*
+ltm/reports/*
+!ltm/reports/.gitkeep
+ltm/snapshots/*
+!ltm/snapshots/.gitkeep
+# --- /ltm-power ---

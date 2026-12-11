@@ -1,0 +1,39 @@
+{
+  "created_by": "ltm-power",
+  "version": "1.0.0",
+  "created_at": "2026-12-11T15:32:00Z",
+  "ltm_py_hash": "62b1c0fb4e7ca22272a1d1f1be7da24a82410ede0e9cc50f652462014e1528bf",
+  "files": [
+    "ltm/README.md",
+    "ltm/config.json",
+    "ltm/manifest.json",
+    "ltm/store/events.jsonl",
+    "ltm/store/checkpoints.jsonl",
+    "ltm/store/sessions.jsonl",
+    "ltm/store/open_threads.jsonl",
+    "ltm/runtime/active-context.json",
+    "ltm/runtime/last-recall.md",
+    "ltm/runtime/current-session.json",
+    "ltm/runtime/health.json",
+    "ltm/bin/ltm.py",
+    "ltm/bin/ltm_mcp.py"
+  ],
+  "hooks": [
+    ".agents/hooks.json",
+    ".kiro/hooks/ltm-postturn-capture.json"
+  ],
+  "steering": [
+    ".agents/skills/ltm/SKILL.md",
+    ".agents/skills/troubleshooting/SKILL.md",
+    ".kiro/steering/ltm-operations.md",
+    ".kiro/steering/ltm-memory-format.md",
+    ".kiro/steering/troubleshooting.md"
+  ],
+  "managed_patches": [
+    {
+      "file": ".gitignore",
+      "start_delimiter": "# --- ltm-power ---",
+      "end_delimiter": "# --- /ltm-power ---"
+    }
+  ]
+}

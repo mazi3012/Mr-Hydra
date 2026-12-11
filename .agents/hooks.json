@@ -1,0 +1,11 @@
+{
+  "ltm-postturn-capture": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "cd .. && python3 ltm/bin/ltm.py capture-turn >/dev/null 2>&1; printf '{}'",
+        "timeout": 10
+      }
+    ]
+  }
+}
