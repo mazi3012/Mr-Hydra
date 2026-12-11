@@ -12,6 +12,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use crate::{canonicalize_value, sha256_hex, CanonicalizeError};
+
 // ---------------------------------------------------------------------
 // RequestId (§4.1): caller-supplied, 1..=128 ASCII URL-safe characters.
 // ---------------------------------------------------------------------
@@ -349,13 +351,35 @@ impl ActionRequest {
     }
 
     /// The `{"type": ..., "params": ...}` object hashed for `action_hash`
-    /// (§4.1), cloned in the exact form Phase 1.3 will canonicalize.
+    /// (§4.1), cloned in the exact form Phase 1.3 canonicalizes.
     #[must_use]
     pub fn hash_input(&self) -> Value {
         let mut map = Map::new();
         map.insert("params".to_owned(), self.params.clone());
         map.insert("type".to_owned(), Value::String(self.action_type.clone()));
         Value::Object(map)
+    }
+
+    /// The RFC 8785 JCS canonical bytes of this request's
+    /// [`hash_input`](Self::hash_input) — the exact bytes stored as the
+    /// `payloads` row and hashed for `payload_hash` (§4.8).
+    ///
+    /// # Errors
+    /// Returns [`CanonicalizeError`] if canonicalization fails; in
+    /// practice [`Value`]s produced by the strict parser always
+    /// canonicalize.
+    pub fn canonical_payload_bytes(&self) -> Result<Vec<u8>, CanonicalizeError> {
+        canonicalize_value(&self.hash_input())
+    }
+
+    /// `action_hash = lowercase_hex(SHA-256(JCS({"type": ..., "params":
+    /// ...})))` (§4.1). Equal to `payload_hash` for action payloads
+    /// (§4.8).
+    ///
+    /// # Errors
+    /// Returns [`CanonicalizeError`] if canonicalization fails.
+    pub fn action_hash(&self) -> Result<String, CanonicalizeError> {
+        Ok(sha256_hex(&self.canonical_payload_bytes()?))
     }
 }
 
