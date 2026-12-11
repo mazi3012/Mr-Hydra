@@ -7,7 +7,7 @@
 | Language | Rust (edition 2021), single static binary |
 | Architecture | Microsoft AGT (`agentmesh = "=4.0.0"`) + Hydra Stateful Runtime |
 | Status | Canonical Build Contract — ready for Phase 1 sign-off |
-| Provisional sections | §2 (AGT facts) and §4.3 (AGT policy schema) are provisional until the Phase 1.4 spike verifies them against the pinned `agentmesh =4.0.0` source |
+| Provisional sections | §2 (AGT facts) and §4.3 (AGT policy schema) verified against pinned `agentmesh =4.0.0` source in Phase 1.4 (2026-12-12); no provisional sections remain |
 | Key decisions | LTM checkpoint `chk_000005`: (1) pin `agentmesh =4.0.0`, `serde_yaml 0.9` isolated in `hydra-policy`; (2) external heads deferred to v1.5, v1 = in-process connectors + Phase 7 workflows + Phase 8 dashboard; (3) SQLite event store replaces a plain JSONL file |
 
 ---
@@ -58,18 +58,20 @@ Hydra protects against a mistaken or prompt-injected agent that can only reach H
 
 ## 2. Facts About Microsoft AGT (`agentmesh`)
 
-> **Provisional until Phase 1.4.** Checked against source on 11 Dec 2026. The Phase 1.4 spike must re-verify every row below against the pinned `agentmesh = "=4.0.0"` source before Phase 2 builds on it. If any behavior differs, stop and report (Phase 1 exit gate).
+> **Verified in Phase 1.4 (2026-12-12)** against the pinned `agentmesh = "=4.0.0"` source (crates.io checksum `d6b48805…`; 4.0.0 is the newest release). The provisional pre-spike draft of this section described an API (`AgtToolsContext`, `VerificationResult`, `signed_attestation`, `ApprovalDecision`, `AttestationContext`, `TrustLevel`, `ApprovalMode`, `kind_for_tool`) that **does not exist** in 4.0.0 (nor in 3.7.0 or `agentmesh-mcp 4.0.0`); it was replaced with the verified facts below. Spike tests: `crates/hydra-policy/tests/agt_spike.rs`.
 
-Pin `agentmesh = "=4.0.0"` in `Cargo.toml` and commit `Cargo.lock`. Do not depend on `git = ...#main`. Do not use `agent-governance 3.2.2`: that release line is superseded by `agentmesh 4.0.0` (verified on crates.io: `agentmesh 4.0.0` is the current Microsoft AGT Rust crate and depends on `serde_yaml = "0.9.34"`, `cedar-policy`, and `regorus`), so pinning the older `agent-governance 3.2.2` would freeze a superseded API. Because `agentmesh 4.0.0` pulls in `serde_yaml 0.9` (deprecated/unmaintained upstream since Mar 2024), `serde_yaml` is kept **strictly inside `hydra-policy`** (the only crate allowed to import `agentmesh` or `serde_yaml`, §3.1), with an exit plan if AGT moves off `serde_yaml`.
+Pin `agentmesh = "=4.0.0"` in `hydra-policy`'s `Cargo.toml` and commit `Cargo.lock`. Do not depend on `git = ...#main`. Do not use `agent-governance 3.2.2`: that release line is superseded by `agentmesh 4.0.0` (verified on crates.io: `agentmesh 4.0.0` is the current Microsoft AGT Rust crate and depends on `aes-gcm =0.10.3`, `agentmesh-mcp ^4.0.0`, `base64 =0.22.1`, `cedar-policy =4.11.0`, `ed25519-dalek =2.2.0`, `hmac =0.12.1`, `rand =0.8.6`, `regex =1.12.3`, `regorus =0.10.1`, `serde =1.0.228`, `serde_json =1.0.150`, `serde_yaml =0.9.34`, `sha2 =0.10.9`, `thiserror =2.0.18`; optional `clap =4.6.1` behind `cli` and `opentelemetry =0.32.0` behind `telemetry` features — neither is a default feature, and `hydra-policy` enables neither), so pinning the older `agent-governance 3.2.2` would freeze a superseded API. Because `agentmesh 4.0.0` pulls in `serde_yaml 0.9` (deprecated/unmaintained upstream since Mar 2024), `serde_yaml` is kept **strictly inside `hydra-policy`** (the only crate allowed to import `agentmesh` or `serde_yaml`, §3.1), with an exit plan if AGT moves off `serde_yaml`. Note: agentmesh declares `rust_version = "1.70"` but pins `ed25519-dalek =2.2.0` (requires Rust 1.81), so the workspace `rust-version` was raised 1.70 → 1.81 in Phase 1.4 (owner-approved).
+
+**Real 4.0.0 API surface** (`agentmesh::policy` / `agentmesh::types`, re-exported at the crate root): `PolicyEngine::new()` / `with_strategy(ConflictResolutionStrategy)`; `load_from_yaml(&str) -> Result<(), PolicyError>` and `load_from_file(&str) -> Result<(), PolicyError>` (the latter canonicalizes the path and rejects `..` traversal components); `is_loaded() -> bool`; `evaluate(action: &str, context: Option<&HashMap<String, serde_yaml::Value>>) -> PolicyDecision` — infallible, no error channel, no attestation result. `PolicyDecision` is `{ Allow, Deny(String), RequiresApproval(String), RateLimited { retry_after_secs: u64 } }`; `PolicyError` is `{ InvalidYaml, Io, Validation(String), InvalidDuration { rule, window, reason } }` and is returned by the load calls only. A higher-level `AgentMeshClient` (trust scoring + hash-chain audit) exists but Hydra uses `PolicyEngine` directly. There are no trust-level/approval-mode enums and no signed-attestation types in 4.0.0.
 
 | Verified AGT Behavior | Mandatory Hydra Requirement |
 |---|---|
-| Allows everything when no policy is loaded | Refuse to start if `agt_policy` is missing, empty, or invalid |
-| Any action not covered by a rule falls through to allow | Check Hydra's strict action registry before calling AGT |
-| Conditions support exact match or list membership only | Implement `gt`, `gte`, `lt`, `lte`, `ne`, and spend caps in Hydra |
-| Rate-limit counters live only in volatile memory | Do not rely on AGT rate-limit counters; use SQLite-backed caps |
-| Returns allow, deny, requires-approval, or rate-limited | Map `rate-limited` to deny |
-| Does not return the full list of all matched rules | Collect and return `matched_rules` from Hydra's own rules |
+| Allows everything when no policy is loaded (`evaluate` returns `Allow` before any profile loads) | Refuse to start if `agt_policy` is missing, empty, or invalid; the `hydra-policy` adapter maps the unloaded engine to deny (`agt_not_loaded`) |
+| With a profile loaded, any action no rule matches falls through to allow | Check Hydra's strict action registry before calling AGT (§4.6 step 1) |
+| Rule `conditions` support exact match or sequence membership only, case-sensitive (keys and values); a conditioned rule never matches without context | Implement `gt`, `gte`, `lt`, `lte`, `ne`, and spend caps in Hydra |
+| `rate_limit` counters live only in volatile memory, keyed by rule name | Do not rely on AGT rate-limit counters; use SQLite-backed caps. Map `RateLimited` to deny with a `retry_after_secs` reason |
+| Returns `Allow` / `Deny(reason)` / `RequiresApproval(reason)` / `RateLimited`; `evaluate` never errors | Map `Deny` → deny, `RequiresApproval` → `needs_approval` (§4.6 step 3); load errors abort startup |
+| Returns a single first-match decision; no matched-rules list | Collect and return `matched_rules` from Hydra's own rules |
 
 **Architectural Consequence:** AGT acts as the first capability gate for action-type allow, deny, and requires-approval. Hydra's own rule and cap engine enforces field predicates, minor-unit amounts, and rolling spend limits. An allow from AGT never overrides a Hydra deny. State this clearly in `README.md`.
 
@@ -177,7 +179,7 @@ Unknown keys in `hydra.yaml` are a hard startup error.
 
 ### 4.3 AGT Policy (`policies/agt.yaml`)
 
-> **Provisional until Phase 1.4.** The schema below is the contract Hydra codes against; the Phase 1.4 spike must verify it against the pinned `agentmesh =4.0.0` policy types. If the real schema differs, update this section and re-verify §2 before Phase 2.2 starts.
+> **Verified in Phase 1.4 (2026-12-12)** against the pinned `agentmesh =4.0.0` `PolicyProfile`/`PolicyRule` types (see §2). The schema below is the real 4.0.0 profile schema; profiles that do not match it (e.g. the superseded provisional `fail_mode`/`tools` shape) fail `load_from_yaml` with `PolicyError` and must abort startup.
 
 ```yaml
 version: "1.0"
@@ -484,14 +486,14 @@ Rules:
 - **1.1** Initialize Cargo workspace, CI checks (`fmt`, `clippy -D warnings`, `test`), `AGENTS.md`, and `LICENSE` (including Microsoft AGT MIT attribution). **Merge** Section 0 + Section 7 into `AGENTS.md` **without overwriting** the existing LTM and branching rules already in that file (append a clearly delimited Hydra build-rules section; if a rule conflicts, stop and ask).
 - **1.2** Implement core domain types and strict JSON/minor-unit parser in `hydra-core` (including duplicate-key rejection per §4.1).
 - **1.3** Implement RFC 8785 JCS canonicalization, SHA-256 hashing, and Ed25519 signing/verification verified against official RFC 8785 test vectors.
-- **1.4** AGT Spike: add integration tests proving every row in Section 2 against `agentmesh = "=4.0.0"`, and verifying the §4.3 policy schema.
+- **1.4** AGT Spike: add `agentmesh = "=4.0.0"` (+ `serde_yaml 0.9`) to `hydra-policy` only and prove the verified §2 behaviors with integration tests (`crates/hydra-policy/tests/agt_spike.rs`): full-profile load, allow/deny/requires-approval/rate-limited mapping, case-sensitive context conditions, fail-closed-on-invalid and fail-closed-on-missing at load, and the adapter's unloaded-engine deny guard. The spike found §2/§4.3 mismatches (reported at the exit gate; owner approved proceeding on the real API): workspace `rust-version` raised 1.70 → 1.81 and §2/§4.3 rewritten to the verified facts.
 
-**Exit Gate:** All Phase 1 tests pass. If any Section 2 / §4.3 AGT behavior or schema differs from pinned source, stop and report before proceeding.
+**Exit Gate:** All Phase 1 tests pass. If any Section 2 / §4.3 AGT behavior or schema differs from pinned source, stop and report before proceeding. *(1.4: differences found, reported, and §2/§4.3 rewritten with owner approval — gate passed.)*
 
 ### Phase 2: Policy Engine
 
 - **2.1** Implement `hydra.yaml` strict config loader and action schema registry (§4.2 complete connector schemas).
-- **2.2** Wrap `agentmesh` behind `PolicyEngine::evaluate(action, context) -> Decision`.
+- **2.2** Build on the Phase 1.4 spike adapter (`hydra_policy::AgtAdapter`): load `policies/agt.yaml` at startup (load failure aborts startup, T05), construct the evaluation context from the request principal/params (§4.5), and run the AGT gate after the registry check (§4.6 steps 1–3). AGT `Allow`/`Deny`/`RequiresApproval`/`RateLimited` map to Hydra decisions per §2; the unloaded-engine case denies. There is no AGT-unavailable error path in 4.0.0 (`evaluate` is infallible) — availability failures surface at load time only.
 - **2.3** Implement Hydra rules, static cap evaluation, HTML/length message sanitization, `llm_reason` fallback (§4.4), and `rule_set_hash` (computed over config + AGT policy + rules).
 - **2.4** Implement `hydra init`, `hydra check` (stateless per §4.7), and `hydra test`.
 

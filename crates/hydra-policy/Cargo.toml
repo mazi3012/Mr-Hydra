@@ -10,7 +10,14 @@ description = "hydra.yaml config loader, action schema registry, Microsoft AGT a
 
 [dependencies]
 hydra-core = { path = "../hydra-core" }
-# Phase 1.4 (AGT spike) adds agentmesh = "=4.0.0" here ONLY, plus
-# serde_yaml = "0.9" — this is the only crate allowed to import either
-# (PRD section 3.1 boundary rule; decision 0002). No dependency is declared
-# until the spike verifies the AGT API against pinned source.
+# Phase 1.4 (AGT spike, verified against pinned agentmesh =4.0.0 source
+# 2026-12-12, PRD section 2): agentmesh is exact-pinned and isolated to
+# this crate — the only crate allowed to import agentmesh / serde_yaml
+# (PRD section 3.1 boundary rule; decision 0002). serde_yaml 0.9 resolves
+# to 0.9.34, matching agentmesh's own pin and its context-value type.
+agentmesh = "=4.0.0"
+serde_yaml = "0.9"
+thiserror = "2.0"
+
+[dev-dependencies]
+serde_json = "1.0"
