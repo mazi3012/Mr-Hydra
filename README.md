@@ -2,7 +2,7 @@
 
 Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions: an agent proposes an action, Hydra validates and evaluates it (Microsoft AGT + Hydra business rules), commits a tamper-evident signed log entry, and only then executes the side effect.
 
-> **Status:** Phase 1.1 (workspace skeleton + CI + LICENSE) merged via PR #11; Phase 1.2 (core domain types + strict JSON/minor-unit parser) merged via PR #12; Phase 1.3 (RFC 8785 JCS + SHA-256 + Ed25519) merged via PR #13; Phase 1.4 (AGT spike: fail-closed adapter over `agentmesh =4.0.0`) merged via PR #14. Phase 2.1 (strict `hydra.yaml` config loader and action schema registry, §4.2) merged via PR #15; Phase 2.2 (`evaluate_agt` gate: registry-first T02 ordering, param-derived context, fail-closed startup load T05) merged via PR #16; Phase 2.3 (Hydra rules/caps engine (§4.4), static §4.6 steps 4–7 evaluation, `rule_set_hash`) merged via PR #17 — still no daemon or store. Next: Phase 2.4 (`hydra init` / `hydra check` / `hydra test`). The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
+> **Status:** Phase 1.1 (workspace skeleton + CI + LICENSE) merged via PR #11; Phase 1.2 (core domain types + strict JSON/minor-unit parser) merged via PR #12; Phase 1.3 (RFC 8785 JCS + SHA-256 + Ed25519) merged via PR #13; Phase 1.4 (AGT spike: fail-closed adapter over `agentmesh =4.0.0`) merged via PR #14. Phase 2.1 (strict `hydra.yaml` config loader and action schema registry, §4.2) merged via PR #15; Phase 2.2 (`evaluate_agt` gate: registry-first T02 ordering, param-derived context, fail-closed startup load T05) merged via PR #16; Phase 2.3 (Hydra rules/caps engine (§4.4), static §4.6 steps 4–7 evaluation, `rule_set_hash`) merged via PR #17. Phase 2.4 (`hydra init` / `hydra check` / `hydra test`, §4.12) is implemented on branch `feat/phase2.4-cli-check-test` pending owner review — the Phase 2 exit gate (T01–T05 + T24, explained decision in under 30 s) is met; still no daemon or store. Next: Phase 3 (signed log & replay). The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
 >
 > **Threat boundary (PRD §1.3):** Hydra protects against a mistaken or prompt-injected agent that can only reach its HTTP API with an agent token. It does **not** protect against a process with direct OS read/write access to `data_dir`, signing keys, or connector credentials — run the agent as a separate OS user or container/sandbox.
 
@@ -19,7 +19,7 @@ Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtim
 
 ## Building
 
-Phase 1.1 initialized the Cargo workspace skeleton and CI. Phase 1.2 implements the core domain types and strict parser in `hydra-core`; Phase 1.3 adds JCS canonicalization, SHA-256, and Ed25519 signing (merged via PR #13); Phase 1.4 adds the AGT spike adapter in `hydra-policy` (merged via PR #14); Phase 2.1 (merged via PR #15) adds the strict `hydra.yaml` config loader and action schema registry; Phase 2.2 (merged via PR #16) adds the `evaluate_agt` gate on the spike adapter; Phase 2.3 (merged via PR #17) adds the Hydra rules/caps engine and `rule_set_hash` — **still no daemon or store**. Next: Phase 2.4 (`hydra init` / `hydra check` / `hydra test`). See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
+Phase 1.1 initialized the Cargo workspace skeleton and CI. Phase 1.2 implements the core domain types and strict parser in `hydra-core`; Phase 1.3 adds JCS canonicalization, SHA-256, and Ed25519 signing (merged via PR #13); Phase 1.4 adds the AGT spike adapter in `hydra-policy` (merged via PR #14); Phase 2.1 (merged via PR #15) adds the strict `hydra.yaml` config loader and action schema registry; Phase 2.2 (merged via PR #16) adds the `evaluate_agt` gate on the spike adapter; Phase 2.3 (merged via PR #17) adds the Hydra rules/caps engine and `rule_set_hash`; Phase 2.4 (on `feat/phase2.4-cli-check-test`, pending owner review) adds the working `hydra` binary (`init`/`check`/`test`) — **still no daemon or store** (Phase 3). See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
 
 Workspace layout (PRD §3.1): `crates/hydra-core`, `crates/hydra-policy`, `crates/hydra-store`, `crates/hydra-runtime`, `crates/hydra-server`, `crates/hydra-cli` (produces the `hydra` binary). Only `hydra-policy` may depend on `agentmesh`/`serde_yaml` (§3.1 boundary rule); external dependencies are added per phase after API verification (Phase 1.4 adds `agentmesh = "=4.0.0"` to `hydra-policy` only and raises the workspace `rust-version` 1.70 → 1.81, forced by the `ed25519-dalek =2.2.0` pin).
 
@@ -104,6 +104,32 @@ Proven by 12 integration tests in `crates/hydra-policy/tests/agt_gate.rs` (unkno
 - **`rule_set_hash` (§5 Phase 2.3)**: `lowercase_hex(SHA-256(JCS({config, agt_policy, rules})))` over the three exact source documents — any byte edit to `hydra.yaml`, `agt.yaml`, or `rules.yaml` changes it. Fails closed when no AGT profile is loaded.
 
 Proven by 29 integration tests in `crates/hydra-policy/tests/rules.rs` (§4.4 example end-to-end, precedence + tie-breaking, all operators, AGT short-circuit/approval/unloaded, T24 `rule_error` cases, static cap limits + currency scoping, T04 hostile-value handling, loader rejections incl. T05 missing-file, `rule_set_hash` determinism/sensitivity/fail-closed).
+
+## CLI: `hydra init` / `hydra check` / `hydra test` (Phase 2.4)
+
+The `hydra` binary now implements the stateless §4.12 surface (`crates/hydra-cli`, clap derive pinned to `=4.6.8`; `tokio` is deferred to the Phase 4 daemon). This closes the Phase 2 exit gate (T01–T05 + T24 pass; a new user gets an explained decision in under 30 seconds — G1).
+
+- **`hydra init [--dir <DIR>]`**: creates `<DIR>/.hydra/` (mode 0700) with distinct 32-byte agent/admin bearer tokens (`tokens.json`, 0600) and an Ed25519 keypair (`signing_key.json`, 0600), plus starter `hydra.yaml` and `policies/agt.yaml`/`policies/rules.yaml` from the §4.2–4.4 templates. Files are create-new only — existing files are never overwritten. The resulting stack is self-validated (loads + `rule_set_hash`) before success is reported; secrets are never printed (only the signing public key).
+- **`hydra check <action.json>`**: stateless dry-run (§4.6 steps 1–2 via the strict parser/registry, steps 3–7 via `Ruleset::evaluate`); prints the §4.5 decision JSON (`decision`, `rule_id`, `matched_rules`, `reason`, `llm_reason`, `action_hash`, `rule_set_hash`, `latency_us`, `dry_run: true`; no `run_id`/`trace_id` until the Phase 4 daemon). Exit codes: 0 allow, 1 deny, 2 error, 3 needs approval. Caps are evaluated statically against the action's own amount (§4.7 empty-window); `--db <path>` (live SQLite caps) is rejected fail-closed until Phase 3/4, and this is stated in `hydra check --help`.
+- **`hydra test <tests.yaml>`**: runs deterministic policy cases through the same real pipeline and prints a per-case `PASS`/`FAIL` report with totals and `rule_set_hash`. Loader lives in `hydra-policy` (§3.1 boundary: only that crate may use `serde_yaml`).
+- **Later commands**: `serve`/`approve`/`reject` (Phase 4), `log` (Phase 3), `resolve` (Phase 5), `kill` (Phase 6), and `run` (Phase 7) are fail-closed stubs that exit 2 and name the owning phase — no behavior is invented ahead of its phase.
+
+**`tests.yaml` schema** (PRD §4.12 requires the command but never defines the format; owner-approved 2026-12-12): strict loader (unknown keys and duplicate YAML keys are hard errors, case names unique/non-empty, `params` must be a mapping, integer precision preserved for the `_minor` checks) with cases `{ name, action: { request_id, type, params }, expect: { decision, rule_id? } }` and `version: 1`. Each case runs the real pipeline, so parse failures expect `deny`/`invalid_action` and unregistered types expect `deny`/`unknown_action`.
+
+```yaml
+version: 1
+cases:
+  - name: small-approved-payment
+    action:
+      request_id: test-1
+      type: payment.create
+      params: { amount_minor: 980000, currency: INR, vendor: Acme }
+    expect:
+      decision: allow
+      rule_id: normal-payment
+```
+
+Proven by 16 binary-level integration tests in `crates/hydra-cli/tests/cli.rs` (init layout/permissions/never-overwrite via `CARGO_BIN_EXE_hydra` in scratch dirs, `check` exit codes 0/1/2/3 incl. unknown_action/invalid_action/static-cap cases, `test` pass/fail/missing exits, later-phase stubs, help text). Full workspace suite: 139 tests passing.
 
 ## License
 
