@@ -10,4 +10,25 @@ description = "SQLite WAL event store, single writer, hash chaining, Ed25519-sig
 
 [dependencies]
 hydra-core = { path = "../hydra-core" }
-# Phase 3 adds rusqlite (bundled) and fs4 per PRD section 3.2.
+# Phase 3 (PRD §3.2/§4.8): SQLite single-writer store. `bundled` compiles
+# the libsqlite3 amalgamation (no system SQLite is present/linked), which
+# keeps the single static binary property and makes the build hermetic.
+# rusqlite is pinned to 0.38.0: `=0.44.0` (latest) declares
+# rust-version 1.89.0, above workspace MSRV 1.81; 0.38.0 is the newest
+# cached release whose API surface this crate uses (Connection,
+# TransactionBehavior::Immediate, params!) and whose bundled SQLite is
+# >= 3.46. `fs4` provides the exclusive data_dir file lock (§4.8).
+rusqlite = { version = "=0.38.0", features = ["bundled"] }
+fs4 = "=1.1.1"
+# RFC 3339 UTC timestamps (§4.8 `ts`, §4.4 rolling windows). 0.4.42 is
+# already in the lockfile transitively and declares rust-version 1.62,
+# well under workspace MSRV 1.81; `clock` (default) gives Utc::now()
+# without `now` feature surprises.
+chrono = { version = "=0.4.44", default-features = false, features = ["clock", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[dev-dependencies]
+# Test-only: direct SQL tampering for the T07/T08 adversarial tests.
+rusqlite = { version = "=0.38.0", features = ["bundled"] }

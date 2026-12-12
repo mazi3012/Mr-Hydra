@@ -306,14 +306,34 @@ fn check_float_minor_denies_invalid_action() {
 }
 
 #[test]
-fn check_db_flag_fails_closed_exit_2() {
+fn check_db_flag_now_records_statefully() {
+    // Phase 3: --db is implemented (live caps + signed log append).
+    // Before Phase 3 this asserted exit 2 fail-closed.
     let dir = scratch_dir("check-db");
     init_ok(&dir);
     write(&dir, "action.json", SMALL_PAYMENT);
     let out = run_hydra(&dir, &["check", "action.json", "--db", "state.db"]);
-    assert_eq!(out.code, 2, "stdout={} stderr={}", out.stdout, out.stderr);
-    assert!(out.stderr.contains("--db"), "stderr: {}", out.stderr);
-    assert!(!out.stdout.contains("\"decision\""), "no decision on error");
+    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("\"decision\": \"allow\""),
+        "stdout: {}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("\"dry_run\": false"),
+        "stdout: {}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("\"run_id\""),
+        "run_id present: {}",
+        out.stdout
+    );
+    assert!(dir.join("state.db").is_file(), "DB created");
+    assert!(
+        dir.join(".hydra/head.json").is_file(),
+        "head checkpoint written"
+    );
 }
 
 const PASSING_TESTS: &str = r#"version: 1
@@ -417,9 +437,6 @@ fn later_phase_commands_fail_closed_exit_2() {
             "Phase 5",
         ),
         (vec!["run", "workflow.yaml"], "Phase 7"),
-        (vec!["log"], "Phase 3"),
-        (vec!["log", "--verify"], "Phase 3"),
-        (vec!["log", "-f"], "Phase 3"),
         (vec!["kill", "worker-1"], "Phase 6"),
     ] {
         let out = run_hydra(&dir, &args);
@@ -434,6 +451,15 @@ fn later_phase_commands_fail_closed_exit_2() {
             out.stderr
         );
     }
+    // Phase 3 decision (PRD §4.12): verify is a subcommand, so the old
+    // `--verify` flag form is rejected by clap with exit 2.
+    let out = run_hydra(&dir, &["log", "--verify"]);
+    assert_eq!(out.code, 2, "log --verify must be rejected: {}", out.stderr);
+    assert!(
+        out.stderr.contains("unexpected argument"),
+        "clap must reject --verify: {}",
+        out.stderr
+    );
 }
 
 #[test]
@@ -466,5 +492,158 @@ fn help_lists_every_command_and_check_help_states_stateless_caps() {
         check_help.stdout.contains("--db"),
         "check help must mention --db: {}",
         check_help.stdout
+    );
+}
+
+/// T06/T07 via the CLI: stateful check appends signed events, the
+/// chain verifies, and `log` tail prints redacted events without raw
+/// payloads (payloads live in their own table, referenced by hash).
+#[test]
+fn stateful_check_records_and_log_verifies_and_tails() {
+    let dir = scratch_dir("phase3-cli");
+    init_ok(&dir);
+    write(&dir, "action.json", SMALL_PAYMENT);
+    let out = run_hydra(&dir, &["check", "action.json", "--db", "state.db"]);
+    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
+
+    let verify = run_hydra(&dir, &["log", "verify", "--db", "state.db"]);
+    assert_eq!(
+        verify.code, 0,
+        "verify must pass: stdout={} stderr={}",
+        verify.stdout, verify.stderr
+    );
+    assert!(
+        verify.stdout.contains("OK"),
+        "verify summary must say OK: {}",
+        verify.stdout
+    );
+
+    let tail = run_hydra(&dir, &["log", "--db", "state.db"]);
+    assert_eq!(
+        tail.code, 0,
+        "stdout={} stderr={}",
+        tail.stdout, tail.stderr
+    );
+    assert!(
+        tail.stdout.contains("decision_recorded"),
+        "tail must show the decision: {}",
+        tail.stdout
+    );
+    assert!(
+        !tail.stdout.contains("amount_minor\":500000"),
+        "tail must not leak raw payload params: {}",
+        tail.stdout
+    );
+}
+
+/// T10/T11 via the CLI: repeated stateful checks accumulate against
+/// the live rolling cap (`daily-payments`, limit 5,000,000 minor,
+/// §4.6 step 5); the run crossing the limit is denied with
+/// `cap:daily-payments`, and a retry of an already-recorded
+/// request_id is idempotent (T11).
+#[test]
+fn stateful_check_enforces_live_cap_across_processes() {
+    let dir = scratch_dir("phase3-live-cap");
+    init_ok(&dir);
+    write(&dir, "a1.json", SMALL_PAYMENT);
+    let first = run_hydra(&dir, &["check", "a1.json", "--db", "state.db"]);
+    assert_eq!(
+        first.code, 0,
+        "stdout={} stderr={}",
+        first.stdout, first.stderr
+    );
+    assert!(first.stdout.contains("\"decision\": \"allow\""));
+
+    // Idempotent retry: same file, same request_id => same decision,
+    // no error, no duplicate side effect outcome.
+    let retry = run_hydra(&dir, &["check", "a1.json", "--db", "state.db"]);
+    assert_eq!(
+        retry.code, 0,
+        "stdout={} stderr={}",
+        retry.stdout, retry.stderr
+    );
+    assert!(
+        retry.stdout.contains("\"decision\": \"allow\""),
+        "{}",
+        retry.stdout
+    );
+
+    // Same request_id, changed payload => conflict (exit 2).
+    let changed = r#"{"request_id":"t-1","type":"payment.create","params":{"amount_minor":600000,"currency":"INR","vendor":"Acme"}}"#;
+    write(&dir, "a1-changed.json", changed);
+    let conflict = run_hydra(&dir, &["check", "a1-changed.json", "--db", "state.db"]);
+    assert_eq!(
+        conflict.code, 2,
+        "changed payload must conflict: stdout={} stderr={}",
+        conflict.stdout, conflict.stderr
+    );
+    assert!(
+        conflict.stderr.contains("409-class conflict"),
+        "stderr={}",
+        conflict.stderr
+    );
+
+    // needs_approval is recorded statefully too (exit 3 = escalation).
+    write(&dir, "big.json", LARGE_PAYMENT);
+    let big = run_hydra(&dir, &["check", "big.json", "--db", "state.db"]);
+    assert_eq!(big.code, 3, "stdout={} stderr={}", big.stdout, big.stderr);
+    assert!(
+        big.stdout.contains("\"decision\": \"needs_approval\""),
+        "stdout={}",
+        big.stdout
+    );
+
+    // Live cap accumulation across processes: 4 more allows of
+    // 900_000 minor (total held = 500_000 + 4*900_000 = 4_100_000),
+    // then one more 900_000 would project 5_000_000 — at the limit,
+    // still allowed; the next 900_000 projects 5_900_000 > limit and
+    // must be denied with cap:daily-payments. Note the needs_approval
+    // run holds a reservation only if it carries cap specs; the
+    // large payment (1_500_000) is held too, so account for it:
+    // held so far = 500_000 (a1) + 1_500_000 (big) = 2_000_000.
+    for i in 0..3 {
+        let body = format!(
+            r#"{{"request_id":"cap-{}","type":"payment.create","params":{{"amount_minor":900000,"currency":"INR","vendor":"Acme"}}}}"#,
+            i + 2
+        );
+        write(&dir, "cap.json", &body);
+        let out = run_hydra(&dir, &["check", "cap.json", "--db", "state.db"]);
+        assert_eq!(
+            out.code,
+            0,
+            "cap-{} must allow: stdout={} stderr={}",
+            i + 2,
+            out.stdout,
+            out.stderr
+        );
+    }
+    // held now 2_000_000 + 2_700_000 = 4_700_000; next 900_000 projects
+    // 5_600_000 > 5_000_000 limit => cap deny.
+    let over = r#"{"request_id":"cap-9","type":"payment.create","params":{"amount_minor":900000,"currency":"INR","vendor":"Acme"}}"#;
+    write(&dir, "cap.json", over);
+    let denied = run_hydra(&dir, &["check", "cap.json", "--db", "state.db"]);
+    assert_eq!(
+        denied.code, 1,
+        "over-cap must deny (exit 1): stdout={} stderr={}",
+        denied.stdout, denied.stderr
+    );
+    assert!(
+        denied
+            .stdout
+            .contains("\"rule_id\": \"cap:daily-payments\""),
+        "stdout={}",
+        denied.stdout
+    );
+    assert!(
+        denied.stdout.contains("\"decision\": \"deny\""),
+        "stdout={}",
+        denied.stdout
+    );
+
+    let verify = run_hydra(&dir, &["log", "verify", "--db", "state.db"]);
+    assert_eq!(
+        verify.code, 0,
+        "stdout={} stderr={}",
+        verify.stdout, verify.stderr
     );
 }
