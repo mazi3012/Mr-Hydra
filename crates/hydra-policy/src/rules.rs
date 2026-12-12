@@ -767,11 +767,35 @@ impl Ruleset {
     /// # Errors
     /// Returns [`RulesError::RuleFault`] on a missing/invalid sum param.
     pub fn check_caps_static(&self, action: &ActionRequest) -> Result<Option<&Cap>, RulesError> {
+        for (cap, amount) in self.applicable_caps(action)? {
+            if amount > cap.limit {
+                return Ok(Some(cap));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every currency-applicable cap for this action paired with the
+    /// action's amount for that cap's `sum` param, in cap `id` order
+    /// (§4.4 currency scoping). The live-store verdict (Phase 3
+    /// `hydra check --db`) sums these amounts against the rolling
+    /// window instead of comparing each amount against the limit
+    /// alone; the static check above is the empty-window special case.
+    ///
+    /// # Errors
+    /// Returns [`RulesError::RuleFault`] when an applicable cap's
+    /// `sum` param is missing or not a valid minor amount (§4.6
+    /// step 6, fail closed).
+    pub fn applicable_caps(
+        &self,
+        action: &ActionRequest,
+    ) -> Result<Vec<(&Cap, MinorUnit)>, RulesError> {
         let currency = action
             .param("currency")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
-        let applicable: Vec<&Cap> = self
+        let mut out = Vec::new();
+        for cap in self
             .caps
             .iter()
             .filter(|cap| cap.applies_to == action.action_type())
@@ -787,8 +811,7 @@ impl Ruleset {
                     !covered_by_scoped
                 }
             })
-            .collect();
-        for cap in applicable {
+        {
             let amount = action.param(&cap.sum).ok_or_else(|| {
                 RulesError::RuleFault(format!(
                     "cap {:?} sum param {:?} is missing from the request",
@@ -801,11 +824,9 @@ impl Ruleset {
                     cap.id, cap.sum
                 ))
             })?;
-            if amount > cap.limit {
-                return Ok(Some(cap));
-            }
+            out.push((cap, amount));
         }
-        Ok(None)
+        Ok(out)
     }
 }
 
@@ -983,7 +1004,16 @@ fn json_equal(a: &JsonValue, b: &JsonValue) -> bool {
 /// the param; a missing or non-scalar placeholder is a
 /// [`RulesError::RuleFault`] (step 6) — fail closed, never render a
 /// half-substituted reason. The rendered text is then sanitized.
-fn render_message(template: &str, action: &ActionRequest) -> Result<String, RulesError> {
+/// Render a rule/cap `message` template against `action` params
+/// (substitute `{params.<name>}` placeholders, then sanitize §4.6
+/// step 7). Public for the live-store cap-deny path (Phase 3
+/// `hydra check --db`), which must produce the identical
+/// operator-facing reason as the static evaluator.
+///
+/// # Errors
+/// Returns [`RulesError::RuleFault`] on an unterminated/ unsupported
+/// placeholder or a missing/non-scalar param (§4.6 step 6).
+pub fn render_message(template: &str, action: &ActionRequest) -> Result<String, RulesError> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find('{') {
