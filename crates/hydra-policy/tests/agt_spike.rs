@@ -9,7 +9,9 @@
 //!   fail-closed-on-missing, T05 direction).
 //! - `evaluate` is infallible and returns `PolicyDecision` directly.
 //! - The raw engine is fail-open (no profile → Allow; no rule match →
-//!   Allow); the adapter guards the unloaded case to Deny.
+//!   Allow); the adapter guards the unloaded case to Deny. The Phase 2.2
+//!   `evaluate_agt` gate (`tests/agt_gate.rs`) adds the §4.6 step-1
+//!   registry check before AGT is consulted (T02).
 //! - Context conditions match case-sensitively (equality / sequence
 //!   membership) against an optional `serde_yaml::Value` map.
 

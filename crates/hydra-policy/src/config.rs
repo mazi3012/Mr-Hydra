@@ -30,6 +30,8 @@ use hydra_core::{ActionRegistry, ActionSchema, Decision, ParamKind, ParamSpec};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::agt::{AgtAdapter, AgtError, AgtPolicyError};
+
 /// Hard startup error from the `hydra.yaml` loader (§4.2).
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -369,6 +371,25 @@ impl HydraConfig {
             registry.register(action.action_type.clone(), action.schema.clone());
         }
         registry
+    }
+
+    /// Load the AGT policy profile named by `agt_policy` (§4.3).
+    ///
+    /// Startup must call this and abort on error — a missing, empty, or
+    /// invalid `policies/agt.yaml` is a hard startup failure (T05, PRD
+    /// §2); there is no fallback to an unloaded (allow-all) engine.
+    ///
+    /// # Errors
+    /// Returns [`AgtError`] if the file at [`Self::agt_policy`] is missing,
+    /// unreadable, empty (no policies declared), or rejected by the pinned
+    /// engine.
+    pub fn load_agt(&self) -> Result<AgtAdapter, AgtError> {
+        let path = self.agt_policy.to_str().ok_or_else(|| {
+            AgtError::Load(AgtPolicyError::Validation(
+                "agt_policy path is not valid UTF-8".to_owned(),
+            ))
+        })?;
+        AgtAdapter::load_from_file(path)
     }
 }
 /// Reject duplicate mapping keys anywhere in the YAML document.
