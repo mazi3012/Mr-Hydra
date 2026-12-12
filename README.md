@@ -15,6 +15,7 @@ Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtim
 - [`docs/troubleshooting.md`](docs/troubleshooting.md): Troubleshooting checklist and known-issues log (imported from `Kiro-SKILLS`).
 - [`docs/decisions/0001-agent-context-policy.md`](docs/decisions/0001-agent-context-policy.md): Accepted policy for keeping durable context in Git.
 - [`docs/decisions/0002-hydra-v1-build-contract-stack.md`](docs/decisions/0002-hydra-v1-build-contract-stack.md): v1 stack decisions — pin `agentmesh = "=4.0.0"` (`serde_yaml 0.9` isolated in `hydra-policy`), external heads deferred to v1.5, SQLite (WAL) signed event store.
+- [`docs/decisions/0003-phase24-cli-and-tests-schema.md`](docs/decisions/0003-phase24-cli-and-tests-schema.md): Phase 2.4 CLI surface — owner-approved strict `tests.yaml` schema, fail-closed later-phase command stubs, `log --verify` flag form.
 - `ltm/`, `.agents/`, `.kiro/`: Local Long-Term Memory tooling, stdio MCP wrapper (`hydra-ltm`), and Antigravity/Kiro hooks & rules.
 
 ## Building
