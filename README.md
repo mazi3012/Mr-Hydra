@@ -2,7 +2,7 @@
 
 Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions: an agent proposes an action, Hydra validates and evaluates it (Microsoft AGT + Hydra business rules), commits a tamper-evident signed log entry, and only then executes the side effect.
 
-> **Status:** Phase 1.1 (workspace skeleton + CI + LICENSE) merged via PR #11; Phase 1.2 (core domain types + strict JSON/minor-unit parser) merged via PR #12; Phase 1.3 (RFC 8785 JCS + SHA-256 + Ed25519) merged via PR #13; Phase 1.4 (AGT spike: fail-closed adapter over `agentmesh =4.0.0`) merged via PR #14. Phase 2.1 (this branch) is the strict `hydra.yaml` config loader and action schema registry (§4.2) — still no daemon or store. The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
+> **Status:** Phase 1.1 (workspace skeleton + CI + LICENSE) merged via PR #11; Phase 1.2 (core domain types + strict JSON/minor-unit parser) merged via PR #12; Phase 1.3 (RFC 8785 JCS + SHA-256 + Ed25519) merged via PR #13; Phase 1.4 (AGT spike: fail-closed adapter over `agentmesh =4.0.0`) merged via PR #14. Phase 2.1 (strict `hydra.yaml` config loader and action schema registry, §4.2) merged via PR #15; Phase 2.2 (this branch) adds the `evaluate_agt` gate (registry-first T02 ordering, param-derived context, fail-closed startup load T05) — still no daemon or store. The v1 contract in `HYDRA_PRD.md` Part 1 is signed off. See `HYDRA_PRD.md` §5 for the phased plan (Phases 1–9) and §6 for required invariant tests (T01–T24).
 >
 > **Threat boundary (PRD §1.3):** Hydra protects against a mistaken or prompt-injected agent that can only reach its HTTP API with an agent token. It does **not** protect against a process with direct OS read/write access to `data_dir`, signing keys, or connector credentials — run the agent as a separate OS user or container/sandbox.
 
@@ -19,7 +19,7 @@ Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtim
 
 ## Building
 
-Phase 1.1 initialized the Cargo workspace skeleton and CI. Phase 1.2 implements the core domain types and strict parser in `hydra-core`; Phase 1.3 adds JCS canonicalization, SHA-256, and Ed25519 signing (merged via PR #13); Phase 1.4 adds the AGT spike adapter in `hydra-policy` (merged via PR #14); Phase 2.1 (this branch) adds the strict `hydra.yaml` config loader and action schema registry — **still no daemon or store**. See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
+Phase 1.1 initialized the Cargo workspace skeleton and CI. Phase 1.2 implements the core domain types and strict parser in `hydra-core`; Phase 1.3 adds JCS canonicalization, SHA-256, and Ed25519 signing (merged via PR #13); Phase 1.4 adds the AGT spike adapter in `hydra-policy` (merged via PR #14); Phase 2.1 (merged via PR #15) adds the strict `hydra.yaml` config loader and action schema registry; Phase 2.2 (this branch) adds the `evaluate_agt` gate on the spike adapter — **still no daemon or store**. See `HYDRA_PRD.md` §5 for the phased plan and §0/§7 for per-phase gates.
 
 Workspace layout (PRD §3.1): `crates/hydra-core`, `crates/hydra-policy`, `crates/hydra-store`, `crates/hydra-runtime`, `crates/hydra-server`, `crates/hydra-cli` (produces the `hydra` binary). Only `hydra-policy` may depend on `agentmesh`/`serde_yaml` (§3.1 boundary rule); external dependencies are added per phase after API verification (Phase 1.4 adds `agentmesh = "=4.0.0"` to `hydra-policy` only and raises the workspace `rust-version` 1.70 → 1.81, forced by the `ed25519-dalek =2.2.0` pin).
 
@@ -65,7 +65,7 @@ Dependencies added in this phase (verified against crates.io before use, per PRD
 - **Evaluate**: infallible `evaluate(action, Option<&HashMap<String, serde_yaml::Value>>) -> PolicyDecision::{Allow, Deny(String), RequiresApproval(String), RateLimited}`. The adapter maps these to Hydra `Decision::{Allow, Deny, NeedsApproval}` (rate-limited → deny with retry reason).
 - **Fail-open hazard, guarded**: the raw engine allows everything when no profile is loaded (and allows actions no rule matches). The adapter denies on the unloaded engine (`agt_not_loaded`); the registry check in `hydra-core` (§4.6 step 1) handles unregistered action types before AGT runs.
 
-Proven by 11 integration tests in `crates/hydra-policy/tests/agt_spike.rs` (full-profile load, allow/deny/approval mapping, case-sensitive context conditions, invalid/missing fail-closed, unloaded deny, rate-limit mapping). Phase 2.2 builds the full `evaluate_agt` integration on this adapter; the `hydra.yaml` config loader is Phase 2.1 and the Hydra rules engine is Phase 2.3.
+Proven by 11 integration tests in `crates/hydra-policy/tests/agt_spike.rs` (full-profile load, allow/deny/approval mapping, case-sensitive context conditions, invalid/missing fail-closed, unloaded deny, rate-limit mapping). The Phase 2.2 `evaluate_agt` integration on this adapter is described in the next section; the Hydra rules engine is Phase 2.3.
 
 > Architecture note (PRD §2): AGT acts as the first capability gate for action-type allow/deny/requires-approval. Hydra's own rule and cap engine enforces field predicates, minor-unit amounts, and rolling spend limits. An allow from AGT never overrides a Hydra deny. (Also stated in `README.md` per PRD §2 — this is that statement.)
 
@@ -79,6 +79,17 @@ Proven by 11 integration tests in `crates/hydra-policy/tests/agt_spike.rs` (full
 - **Context**: operator string lists under `context:` (e.g. `approved_vendors`) exposed by name for Hydra rules' `value_from: context.<name>` lookups (Phase 2.3); absent `context:` means no lists.
 
 Proven by 20 integration tests in `crates/hydra-policy/tests/config_spike.rs` (valid parse + registry enforcement incl. T01, unknown top-level/param keys, duplicate YAML keys, bad version/default/param type, unknown connector references and kinds, https URL enforcement, LLM adapter requirements, file round-trip).
+
+## AGT gate (Phase 2.2)
+
+`hydra-policy` now wires the §4.6 decision path's first three steps around the spike adapter: `HydraConfig::load_agt()` loads the `agt_policy` profile at startup (a missing, empty, or invalid `policies/agt.yaml` aborts startup — T05, PRD §2 "missing, empty, or invalid"), and `AgtAdapter::evaluate_agt(&registry, &action)` runs the gate.
+
+- **Registry check first (T02)**: an unregistered action type denies as `unknown_action` (§4.6 step 1) **without consulting AGT** — the engine's allow-by-default fall-through never applies to unknown types, and unknown calls never consume engine state such as rate-limit counters. §4.6 step 2 (`invalid_action`) remains the strict parser's job and runs before this gate in the daemon path (Phase 4).
+- **Param-derived context (§4.5)**: the AGT condition context is built from the request params (`hydra_policy::agt_context`) — each top-level param key maps to a context entry, nested objects/arrays preserved for the engine's protocol facets, integers staying exact. There is no request-principal type in the §4.5 contract (the §4.11 bearer-token identity is an HTTP-layer concern owned by Phase 4), so the params are the whole evaluation context. Rule `conditions` match case-sensitively (pinned-engine semantics).
+- **Decision mapping (§2)**: AGT `Allow` → allow, `Deny` → deny, `RequiresApproval` → `needs_approval`, `RateLimited` → deny with a retry reason; an unloaded engine denies (`agt_not_loaded`). `evaluate` is infallible in 4.0.0, so availability failures surface at load time only.
+- **Empty-profile guard**: the pinned engine accepts `policies: []` as loaded (then allows everything); the adapter refuses empty profiles at load (`AgtError::EmptyProfile`) and mirrors the engine's `..`-traversal path rejection in `load_from_file`.
+
+Proven by 12 integration tests in `crates/hydra-policy/tests/agt_gate.rs` (unknown-action ordering incl. rate-limit isolation, param-conditioned deny/allow, case-sensitive conditions through the gate, approval/unloaded mapping, context shape, empty/traversal/missing fail-closed, `load_agt` round-trip).
 
 ## License
 
