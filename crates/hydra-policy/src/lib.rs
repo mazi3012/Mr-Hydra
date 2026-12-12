@@ -3,11 +3,14 @@
 //!
 //! Phase 1.4 landed the AGT spike: [`agt::AgtAdapter`] wraps the pinned
 //! `agentmesh = "=4.0.0"` policy engine behind a fail-closed surface.
-//! This is the ONLY crate allowed to depend on `agentmesh` / `serde_yaml`
-//! (PRD §3.1 boundary rule; decision 0002). The config loader, schema
-//! registry, Hydra rules engine, and `rule_set_hash` arrive in Phase 2.
-//! See `HYDRA_PRD.md` §§2, 4.3, 5.
+//! Phase 2.1 adds the strict `hydra.yaml` config loader ([`config::HydraConfig`])
+//! and the action schema registry it builds ([`config::RegisteredAction`],
+//! [`config::Connector`]). This is the ONLY crate allowed to depend on
+//! `agentmesh` / `serde_yaml` (PRD §3.1 boundary rule; decision 0002).
+//! See `HYDRA_PRD.md` §§2, 4.2–4.3, 5.
 
 pub mod agt;
+pub mod config;
 
 pub use agt::{AgtAdapter, AgtError, AgtVerdict};
+pub use config::{ConfigError, Connector, HydraConfig, RegisteredAction};
