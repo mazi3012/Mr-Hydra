@@ -189,6 +189,8 @@ pub struct HydraConfig {
     actions: BTreeMap<String, RegisteredAction>,
     connectors: BTreeMap<String, Connector>,
     context: BTreeMap<String, Vec<String>>,
+    /// Exact source bytes; hashed into `rule_set_hash` (Phase 2.3).
+    raw_yaml: String,
 }
 
 impl HydraConfig {
@@ -206,7 +208,7 @@ impl HydraConfig {
         reject_yaml_duplicates(raw)?;
 
         let raw_cfg: RawConfig = serde_yaml::from_str(raw)?;
-        Self::validate(raw_cfg)
+        Self::validate(raw_cfg, raw)
     }
 
     /// Load, parse, and validate `hydra.yaml` from disk (§4.2).
@@ -219,7 +221,7 @@ impl HydraConfig {
         Self::parse(&raw)
     }
 
-    fn validate(raw: RawConfig) -> Result<Self, ConfigError> {
+    fn validate(raw: RawConfig, raw_yaml: &str) -> Result<Self, ConfigError> {
         if raw.version != 1 {
             return Err(invalid(
                 "version",
@@ -289,6 +291,7 @@ impl HydraConfig {
             actions,
             connectors,
             context: raw.context,
+            raw_yaml: raw_yaml.to_owned(),
         })
     }
 
@@ -391,6 +394,27 @@ impl HydraConfig {
         })?;
         AgtAdapter::load_from_file(path)
     }
+
+    /// Load the Hydra rules file named by `rules` (§4.4), cross-checked
+    /// against this config (registered action types, declared params,
+    /// context lists).
+    ///
+    /// Startup must call this and abort on error — a missing or
+    /// malformed `policies/rules.yaml` is a hard startup failure (T05).
+    ///
+    /// # Errors
+    /// Returns [`crate::rules::RulesError`] if the file at
+    /// [`Self::rules_path`] is missing, unreadable, or invalid.
+    pub fn load_rules(&self) -> Result<crate::rules::Ruleset, crate::rules::RulesError> {
+        crate::rules::Ruleset::load_from_file(&self.rules_path, self)
+    }
+
+    /// The exact `hydra.yaml` source bytes this config was parsed from
+    /// (hashed into `rule_set_hash`, Phase 2.3).
+    #[must_use]
+    pub fn raw_yaml(&self) -> &str {
+        &self.raw_yaml
+    }
 }
 /// Reject duplicate mapping keys anywhere in the YAML document.
 /// `serde_yaml::Value` collapses duplicates during parsing, so this
@@ -398,6 +422,19 @@ impl HydraConfig {
 /// key *while* the map is being visited. Mirrors the Phase 1.2
 /// duplicate-key scan for JSON action bodies.
 fn reject_yaml_duplicates(raw: &str) -> Result<(), ConfigError> {
+    scan_yaml_duplicates(raw).map_err(|message| ConfigError::Invalid {
+        where_: "hydra.yaml".to_owned(),
+        message,
+    })
+}
+
+/// Shared duplicate-key scanner for both YAML loaders (`hydra.yaml`
+/// §4.2 and `rules.yaml` §4.4). Returns the duplicate-key message on
+/// failure; malformed YAML also surfaces here (the checking wrapper
+/// reports it with location info) — callers map either to their own
+/// error type. Note: a document that is valid YAML but fails the
+/// *schema* is not this scanner's concern.
+pub(crate) fn scan_yaml_duplicates(raw: &str) -> Result<(), String> {
     use serde::de::{self, MapAccess, SeqAccess, Visitor};
     use serde::Deserializer;
     use std::fmt;
@@ -487,7 +524,7 @@ fn reject_yaml_duplicates(raw: &str) -> Result<(), ConfigError> {
     // Deserialize straight into CheckedValue (its visitor rejects
     // duplicate map keys as it walks). serde_yaml reports the error
     // with location info.
-    let _checked: CheckedValue = serde_yaml::from_str(raw)?;
+    let _checked: CheckedValue = serde_yaml::from_str(raw).map_err(|e| e.to_string())?;
     Ok(())
 }
 

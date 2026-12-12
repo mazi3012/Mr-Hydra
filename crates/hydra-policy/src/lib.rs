@@ -7,13 +7,17 @@
 //! and the action schema registry it builds ([`config::RegisteredAction`],
 //! [`config::Connector`]). Phase 2.2 adds the [`agt::AgtAdapter::evaluate_agt`]
 //! gate (registry check first, T02; param-derived condition context) and
-//! [`config::HydraConfig::load_agt`] startup loading (T05). This is the ONLY
+//! [`config::HydraConfig::load_agt`] startup loading (T05). Phase 2.3 adds the
+//! Hydra rules/caps engine ([`rules::Ruleset`], §4.4), static §4.6 steps 4–7
+//! evaluation, and [`rules::rule_set_hash`]. This is the ONLY
 //! crate allowed to depend on
 //! `agentmesh` / `serde_yaml` (PRD §3.1 boundary rule; decision 0002).
-//! See `HYDRA_PRD.md` §§2, 4.2–4.3, 5.
+//! See `HYDRA_PRD.md` §§2, 4.2–4.4, 5.
 
 pub mod agt;
 pub mod config;
+pub mod rules;
 
 pub use agt::{agt_context, AgtAdapter, AgtError, AgtPolicyError, AgtVerdict};
 pub use config::{ConfigError, Connector, HydraConfig, RegisteredAction};
+pub use rules::{rule_set_hash, Cap, Condition, Op, Rule, RuleEvaluation, RulesError, Ruleset};

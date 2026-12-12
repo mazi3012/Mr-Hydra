@@ -70,6 +70,9 @@ pub struct AgtVerdict {
 /// Fail-closed wrapper around the pinned AGT [`PolicyEngine`].
 pub struct AgtAdapter {
     engine: PolicyEngine,
+    /// Exact profile YAML this adapter was loaded from; hashed into
+    /// `rule_set_hash` (Phase 2.3). `None` when unloaded.
+    profile_yaml: Option<String>,
 }
 
 impl AgtAdapter {
@@ -85,7 +88,10 @@ impl AgtAdapter {
         reject_empty_profile(yaml)?;
         let engine = PolicyEngine::new();
         engine.load_from_yaml(yaml)?;
-        Ok(Self { engine })
+        Ok(Self {
+            engine,
+            profile_yaml: Some(yaml.to_owned()),
+        })
     }
 
     /// Load a policy profile from a YAML file on disk.
@@ -124,7 +130,16 @@ impl AgtAdapter {
     pub fn unloaded() -> Self {
         Self {
             engine: PolicyEngine::new(),
+            profile_yaml: None,
         }
+    }
+
+    /// The exact profile YAML this adapter was loaded from, or `None`
+    /// when unloaded. `rule_set_hash` (Phase 2.3) hashes these bytes;
+    /// an unloaded adapter makes the hash fail closed.
+    #[must_use]
+    pub fn profile_yaml(&self) -> Option<&str> {
+        self.profile_yaml.as_deref()
     }
 
     /// Whether a policy profile is loaded.
