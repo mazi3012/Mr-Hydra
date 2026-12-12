@@ -1,0 +1,698 @@
+//! Strict `hydra.yaml` configuration loader (PRD §4.2).
+//!
+//! Phase 2.1: implements 2.1 (strict `hydra.yaml` config loader and action
+//! schema registry, §4.2 complete connector schemas). Unknown keys at any
+//! level are a hard startup error — an operator typo must never silently
+//! widen policy. The loader builds the [`ActionRegistry`] the Phase 1.2
+//! strict parser consumes, plus the connector registry Phase 5/6 use.
+//!
+//! Connector validation follows §4.2 exactly:
+//! - `mock`: required `kind`, `idempotent` (bool); no optional keys.
+//! - `http_webhook`: required `kind`, `idempotent`, `url` (https URL),
+//!   `secret_env` (env var name); optional `timeout_secs` (default 10).
+//!   The secret is loaded from the named env var at startup, never from
+//!   YAML — the config stores only the variable *name*.
+//! - `llm`: required `kind`, `idempotent`; optional `adapter` (default
+//!   `mock`), `base_url`, `model`, `api_key_env`, `timeout_secs`
+//!   (default 30). `adapter: openai_compatible` requires `base_url`,
+//!   `model`, and `api_key_env`.
+//!
+//! Fail-closed: every loader error aborts startup. Missing required
+//! fields are errors; action `connector` references are validated
+//! against the connector registry so an unknown name fails startup
+//! rather than first use.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use hydra_core::{ActionRegistry, ActionSchema, Decision, ParamKind, ParamSpec};
+use serde::Deserialize;
+use thiserror::Error;
+
+/// Hard startup error from the `hydra.yaml` loader (§4.2).
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("config file error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("invalid hydra.yaml at {where_}: {message}")]
+    Invalid { where_: String, message: String },
+
+    #[error("invalid hydra.yaml YAML: {0}")]
+    Yaml(#[from] serde_yaml::Error),
+}
+
+fn invalid(where_: &str, message: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid {
+        where_: where_.to_owned(),
+        message: message.into(),
+    }
+}
+
+/// Strict raw `hydra.yaml` document (§4.2). `deny_unknown_fields`
+/// rejects any unrecognized key at every derived mapping level.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    version: u32,
+    data_dir: PathBuf,
+    head_path: PathBuf,
+    listen: SocketAddr,
+    agt_policy: PathBuf,
+    rules: PathBuf,
+    actions: BTreeMap<String, RawAction>,
+    connectors: BTreeMap<String, serde_yaml::Value>,
+    #[serde(default)]
+    context: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAction {
+    default: String,
+    connector: String,
+    params: BTreeMap<String, RawParam>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawParam {
+    #[serde(rename = "type")]
+    type_: String,
+    required: bool,
+}
+
+fn param_kind(where_: &str, type_: &str) -> Result<ParamKind, ConfigError> {
+    match type_ {
+        "integer" => Ok(ParamKind::Integer),
+        "string" => Ok(ParamKind::Str),
+        "boolean" => Ok(ParamKind::Bool),
+        "array" => Ok(ParamKind::Array),
+        "object" => Ok(ParamKind::Object),
+        "any" => Ok(ParamKind::Any),
+        other => Err(invalid(
+            where_,
+            format!(
+                "unknown param type {other:?} (expected integer, string, boolean, array, object, or any)"
+            ),
+        )),
+    }
+}
+
+fn parse_action_default(where_: &str, raw: &str) -> Result<Decision, ConfigError> {
+    match raw {
+        "allow" => Ok(Decision::Allow),
+        "deny" => Ok(Decision::Deny),
+        "require_approval" | "needs_approval" => Ok(Decision::NeedsApproval),
+        other => Err(invalid(
+            where_,
+            format!(
+                "unknown action default {other:?} (expected allow, deny, require_approval, or needs_approval)"
+            ),
+        )),
+    }
+}
+
+/// One validated connector block (§4.2 complete schemas).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Connector {
+    Mock {
+        name: String,
+        idempotent: bool,
+    },
+    HttpWebhook {
+        name: String,
+        idempotent: bool,
+        url: String,
+        secret_env: String,
+        timeout_secs: u64,
+    },
+    Llm {
+        name: String,
+        idempotent: bool,
+        adapter: String,
+        base_url: Option<String>,
+        model: Option<String>,
+        api_key_env: Option<String>,
+        timeout_secs: u64,
+    },
+}
+
+impl Connector {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Connector::Mock { name, .. }
+            | Connector::HttpWebhook { name, .. }
+            | Connector::Llm { name, .. } => name,
+        }
+    }
+    #[must_use]
+    pub fn idempotent(&self) -> bool {
+        match self {
+            Connector::Mock { idempotent, .. }
+            | Connector::HttpWebhook { idempotent, .. }
+            | Connector::Llm { idempotent, .. } => *idempotent,
+        }
+    }
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Connector::Mock { .. } => "mock",
+            Connector::HttpWebhook { .. } => "http_webhook",
+            Connector::Llm { .. } => "llm",
+        }
+    }
+}
+
+/// A registered action type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegisteredAction {
+    pub action_type: String,
+    pub default: Decision,
+    pub connector: String,
+    pub schema: ActionSchema,
+}
+
+/// Fully validated `hydra.yaml` (§4.2), ready for startup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HydraConfig {
+    version: u32,
+    data_dir: PathBuf,
+    head_path: PathBuf,
+    listen: SocketAddr,
+    agt_policy: PathBuf,
+    rules_path: PathBuf,
+    actions: BTreeMap<String, RegisteredAction>,
+    connectors: BTreeMap<String, Connector>,
+    context: BTreeMap<String, Vec<String>>,
+}
+
+impl HydraConfig {
+    /// Parse and validate a `hydra.yaml` document from a string.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] on any malformed YAML, unknown key,
+    /// missing required field, unknown param type / action default /
+    /// connector kind, connector schema violation, or action referencing
+    /// an unregistered connector. All errors abort startup (§4.2).
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        // `serde_yaml` silently overwrites duplicate keys in a mapping;
+        // reject them up front so `hydra.yaml` typos like `version: 1`
+        // followed by `version: 2` cannot smuggle a second definition.
+        reject_yaml_duplicates(raw)?;
+
+        let raw_cfg: RawConfig = serde_yaml::from_str(raw)?;
+        Self::validate(raw_cfg)
+    }
+
+    /// Load, parse, and validate `hydra.yaml` from disk (§4.2).
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if the file cannot be read or fails
+    /// [`HydraConfig::parse`] validation.
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(path.as_ref())?;
+        Self::parse(&raw)
+    }
+
+    fn validate(raw: RawConfig) -> Result<Self, ConfigError> {
+        if raw.version != 1 {
+            return Err(invalid(
+                "version",
+                format!("unsupported config version {}; expected 1", raw.version),
+            ));
+        }
+
+        // Connectors first: actions reference them by name, and an
+        // unknown name must fail here, not at first execution.
+        let mut connectors = BTreeMap::new();
+        for (name, block) in &raw.connectors {
+            let connector = validate_connector(name, block)?;
+            connectors.insert(name.clone(), connector);
+        }
+
+        let mut actions = BTreeMap::new();
+        for (action_type, raw_action) in &raw.actions {
+            let where_action = format!("actions.{action_type}");
+            let default =
+                parse_action_default(&format!("{where_action}.default"), &raw_action.default)?;
+
+            if !connectors.contains_key(&raw_action.connector) {
+                return Err(invalid(
+                    &format!("{where_action}.connector"),
+                    format!(
+                        "unknown connector {:?} (not defined under connectors:)",
+                        raw_action.connector
+                    ),
+                ));
+            }
+
+            let mut schema = ActionSchema::new();
+            for (param_name, raw_param) in &raw_action.params {
+                let where_param = format!("{where_action}.params.{param_name}");
+                let kind = param_kind(&where_param, &raw_param.type_)?;
+                let spec = if raw_param.required {
+                    ParamSpec::required(kind)
+                } else {
+                    ParamSpec::optional(kind)
+                };
+                if schema.register(param_name.clone(), spec).is_some() {
+                    return Err(invalid(
+                        &where_param,
+                        format!("duplicate param {param_name:?}"),
+                    ));
+                }
+            }
+
+            actions.insert(
+                action_type.clone(),
+                RegisteredAction {
+                    action_type: action_type.clone(),
+                    default,
+                    connector: raw_action.connector.clone(),
+                    schema,
+                },
+            );
+        }
+
+        Ok(Self {
+            version: raw.version,
+            data_dir: raw.data_dir,
+            head_path: raw.head_path,
+            listen: raw.listen,
+            agt_policy: raw.agt_policy,
+            rules_path: raw.rules,
+            actions,
+            connectors,
+            context: raw.context,
+        })
+    }
+
+    /// Config format version (must be `1`).
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Data directory (§4.2 `data_dir`).
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// External head checkpoint path (§4.2 `head_path`).
+    #[must_use]
+    pub fn head_path(&self) -> &Path {
+        &self.head_path
+    }
+
+    /// HTTP listen address (§4.2 `listen`).
+    #[must_use]
+    pub fn listen(&self) -> SocketAddr {
+        self.listen
+    }
+
+    /// AGT policy file path (§4.2 `agt_policy`).
+    #[must_use]
+    pub fn agt_policy(&self) -> &Path {
+        &self.agt_policy
+    }
+
+    /// Hydra rules file path (§4.2 `rules`).
+    #[must_use]
+    pub fn rules_path(&self) -> &Path {
+        &self.rules_path
+    }
+
+    /// Operator context lists (§4.2 `context`).
+    #[must_use]
+    pub fn context(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.context
+    }
+
+    /// One context list by name (e.g. `"approved_vendors"`).
+    #[must_use]
+    pub fn context_list(&self, name: &str) -> Option<&Vec<String>> {
+        self.context.get(name)
+    }
+
+    /// Look up a registered action by type (§4.2 `actions:`).
+    #[must_use]
+    pub fn registered_action(&self, action_type: &str) -> Option<&RegisteredAction> {
+        self.actions.get(action_type)
+    }
+
+    /// All registered action types, in deterministic order.
+    pub fn action_types(&self) -> impl Iterator<Item = &String> {
+        self.actions.keys()
+    }
+
+    /// Look up a connector by name (§4.2 `connectors:`).
+    #[must_use]
+    pub fn connector(&self, name: &str) -> Option<&Connector> {
+        self.connectors.get(name)
+    }
+
+    /// All connector names, in deterministic order.
+    pub fn connector_names(&self) -> impl Iterator<Item = &String> {
+        self.connectors.keys()
+    }
+
+    /// Build the [`ActionRegistry`] (§4.2 `actions:` → §4.6 step 1/2)
+    /// the Phase 1.2 strict parser consumes.
+    #[must_use]
+    pub fn registry(&self) -> ActionRegistry {
+        let mut registry = ActionRegistry::new();
+        for action in self.actions.values() {
+            registry.register(action.action_type.clone(), action.schema.clone());
+        }
+        registry
+    }
+}
+/// Reject duplicate mapping keys anywhere in the YAML document.
+/// `serde_yaml::Value` collapses duplicates during parsing, so this
+/// deserializes through a checking wrapper that errors on a repeated
+/// key *while* the map is being visited. Mirrors the Phase 1.2
+/// duplicate-key scan for JSON action bodies.
+fn reject_yaml_duplicates(raw: &str) -> Result<(), ConfigError> {
+    use serde::de::{self, MapAccess, SeqAccess, Visitor};
+    use serde::Deserializer;
+    use std::fmt;
+
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    enum CheckedValue {
+        Scalar,
+        Seq(Vec<CheckedValue>),
+        Map(BTreeMap<String, CheckedValue>),
+    }
+
+    impl<'de> Deserialize<'de> for CheckedValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = CheckedValue;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("any YAML value")
+                }
+
+                fn visit_bool<E: de::Error>(self, _v: bool) -> Result<CheckedValue, E> {
+                    Ok(CheckedValue::Scalar)
+                }
+                fn visit_i64<E: de::Error>(self, _v: i64) -> Result<CheckedValue, E> {
+                    Ok(CheckedValue::Scalar)
+                }
+                fn visit_u64<E: de::Error>(self, _v: u64) -> Result<CheckedValue, E> {
+                    Ok(CheckedValue::Scalar)
+                }
+                fn visit_f64<E: de::Error>(self, _v: f64) -> Result<CheckedValue, E> {
+                    Ok(CheckedValue::Scalar)
+                }
+                fn visit_str<E: de::Error>(self, _v: &str) -> Result<CheckedValue, E> {
+                    Ok(CheckedValue::Scalar)
+                }
+                fn visit_string<E: de::Error>(self, _v: String) -> Result<CheckedValue, E> {
+                    Ok(CheckedValue::Scalar)
+                }
+                fn visit_none<E: de::Error>(self) -> Result<CheckedValue, E> {
+                    Ok(CheckedValue::Scalar)
+                }
+                fn visit_some<D2>(self, d: D2) -> Result<CheckedValue, D2::Error>
+                where
+                    D2: Deserializer<'de>,
+                {
+                    CheckedValue::deserialize(d)
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<CheckedValue, E> {
+                    Ok(CheckedValue::Scalar)
+                }
+                fn visit_seq<A>(self, mut seq: A) -> Result<CheckedValue, A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    let mut items = Vec::new();
+                    while let Some(item) = seq.next_element::<CheckedValue>()? {
+                        items.push(item);
+                    }
+                    Ok(CheckedValue::Seq(items))
+                }
+                fn visit_map<A>(self, mut map: A) -> Result<CheckedValue, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let mut out: BTreeMap<String, CheckedValue> = BTreeMap::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if out.contains_key(&key) {
+                            return Err(de::Error::custom(format!(
+                                "duplicate key {key:?} in mapping"
+                            )));
+                        }
+                        let val: CheckedValue = map.next_value()?;
+                        out.insert(key, val);
+                    }
+                    Ok(CheckedValue::Map(out))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    // Deserialize straight into CheckedValue (its visitor rejects
+    // duplicate map keys as it walks). serde_yaml reports the error
+    // with location info.
+    let _checked: CheckedValue = serde_yaml::from_str(raw)?;
+    Ok(())
+}
+
+/// Connector field helper.
+fn connector_field<'a>(
+    where_: &str,
+    map: &'a serde_yaml::Mapping,
+    key: &str,
+) -> Result<&'a serde_yaml::Value, ConfigError> {
+    map.get(serde_yaml::Value::String(key.to_owned()))
+        .ok_or_else(|| invalid(where_, format!("missing required key {key:?}")))
+}
+
+fn expect_bool(
+    where_: &str,
+    map: &serde_yaml::Mapping,
+    key: &str,
+    required: bool,
+) -> Result<Option<bool>, ConfigError> {
+    match map.get(serde_yaml::Value::String(key.to_owned())) {
+        Some(serde_yaml::Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(invalid(where_, format!("key {key:?} must be a boolean"))),
+        None if required => Err(invalid(where_, format!("missing required key {key:?}"))),
+        None => Ok(None),
+    }
+}
+
+fn expect_string(
+    where_: &str,
+    map: &serde_yaml::Mapping,
+    key: &str,
+    required: bool,
+) -> Result<Option<String>, ConfigError> {
+    match map.get(serde_yaml::Value::String(key.to_owned())) {
+        Some(serde_yaml::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid(where_, format!("key {key:?} must be a string"))),
+        None if required => Err(invalid(where_, format!("missing required key {key:?}"))),
+        None => Ok(None),
+    }
+}
+
+fn expect_u64(
+    where_: &str,
+    map: &serde_yaml::Mapping,
+    key: &str,
+    default: u64,
+) -> Result<u64, ConfigError> {
+    match map.get(serde_yaml::Value::String(key.to_owned())) {
+        Some(serde_yaml::Value::Number(n)) => n.as_u64().ok_or_else(|| {
+            invalid(
+                where_,
+                format!("key {key:?} must be a non-negative integer"),
+            )
+        }),
+        Some(_) => Err(invalid(
+            where_,
+            format!("key {key:?} must be a non-negative integer"),
+        )),
+        None => Ok(default),
+    }
+}
+
+fn reject_unknown_keys(
+    where_: &str,
+    map: &serde_yaml::Mapping,
+    allowed: &[&str],
+) -> Result<(), ConfigError> {
+    for key in map.keys() {
+        let key_str = match key {
+            serde_yaml::Value::String(s) => s.clone(),
+            other => format!("{other:?}"),
+        };
+        if !allowed.contains(&key_str.as_str()) {
+            return Err(invalid(
+                where_,
+                format!("unknown key {key_str:?} (allowed: {})", allowed.join(", ")),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_https_url(where_: &str, url: &str) -> Result<String, ConfigError> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(invalid(
+            where_,
+            format!("url must be an https URL, got {url:?}"),
+        ));
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        return Err(invalid(where_, format!("url has no host: {url:?}")));
+    }
+    Ok(url.to_owned())
+}
+
+fn validate_env_name(where_: &str, field: &str, name: &str) -> Result<String, ConfigError> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(invalid(
+            where_,
+            format!(
+                "{field} must be a valid env var name (ASCII alphanumeric or '_'), got {name:?}"
+            ),
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn validate_connector(name: &str, block: &serde_yaml::Value) -> Result<Connector, ConfigError> {
+    let where_ = format!("connectors.{name}");
+    let serde_yaml::Value::Mapping(map) = block else {
+        return Err(invalid(&where_, "connector block must be a mapping"));
+    };
+
+    let kind = match connector_field(&where_, map, "kind")? {
+        serde_yaml::Value::String(s) => s.clone(),
+        _ => {
+            return Err(invalid(
+                &where_,
+                "key \"kind\" must be a string (mock, http_webhook, or llm)",
+            ));
+        }
+    };
+
+    match kind.as_str() {
+        "mock" => {
+            reject_unknown_keys(&where_, map, &["kind", "idempotent"])?;
+            let idempotent =
+                expect_bool(&where_, map, "idempotent", true)?.expect("required checked above");
+            Ok(Connector::Mock {
+                name: name.to_owned(),
+                idempotent,
+            })
+        }
+        "http_webhook" => {
+            reject_unknown_keys(
+                &where_,
+                map,
+                &["kind", "idempotent", "url", "secret_env", "timeout_secs"],
+            )?;
+            let idempotent =
+                expect_bool(&where_, map, "idempotent", true)?.expect("required checked above");
+            let url_raw =
+                expect_string(&where_, map, "url", true)?.expect("required checked above");
+            let url = validate_https_url(&where_, &url_raw)?;
+            let secret_raw =
+                expect_string(&where_, map, "secret_env", true)?.expect("required checked above");
+            let secret_env = validate_env_name(&where_, "secret_env", &secret_raw)?;
+            let timeout_secs = expect_u64(&where_, map, "timeout_secs", 10)?;
+            Ok(Connector::HttpWebhook {
+                name: name.to_owned(),
+                idempotent,
+                url,
+                secret_env,
+                timeout_secs,
+            })
+        }
+        "llm" => {
+            reject_unknown_keys(
+                &where_,
+                map,
+                &[
+                    "kind",
+                    "idempotent",
+                    "adapter",
+                    "base_url",
+                    "model",
+                    "api_key_env",
+                    "timeout_secs",
+                ],
+            )?;
+            let idempotent =
+                expect_bool(&where_, map, "idempotent", true)?.expect("required checked above");
+            let adapter =
+                expect_string(&where_, map, "adapter", false)?.unwrap_or_else(|| "mock".to_owned());
+            let base_url = expect_string(&where_, map, "base_url", false)?;
+            let model = expect_string(&where_, map, "model", false)?;
+            let api_key_env = expect_string(&where_, map, "api_key_env", false)?;
+            let timeout_secs = expect_u64(&where_, map, "timeout_secs", 30)?;
+
+            if adapter == "openai_compatible" {
+                if base_url.is_none() {
+                    return Err(invalid(
+                        &where_,
+                        "adapter \"openai_compatible\" requires \"base_url\"",
+                    ));
+                }
+                if model.is_none() {
+                    return Err(invalid(
+                        &where_,
+                        "adapter \"openai_compatible\" requires \"model\"",
+                    ));
+                }
+                if api_key_env.is_none() {
+                    return Err(invalid(
+                        &where_,
+                        "adapter \"openai_compatible\" requires \"api_key_env\"",
+                    ));
+                }
+            } else if adapter != "mock" {
+                return Err(invalid(
+                    &where_,
+                    format!("unknown llm adapter {adapter:?} (expected mock or openai_compatible)"),
+                ));
+            }
+
+            let api_key_env = match api_key_env {
+                Some(raw) => Some(validate_env_name(&where_, "api_key_env", &raw)?),
+                None => None,
+            };
+
+            Ok(Connector::Llm {
+                name: name.to_owned(),
+                idempotent,
+                adapter,
+                base_url,
+                model,
+                api_key_env,
+                timeout_secs,
+            })
+        }
+        other => Err(invalid(
+            &where_,
+            format!("unknown connector kind {other:?} (expected mock, http_webhook, or llm)"),
+        )),
+    }
+}
