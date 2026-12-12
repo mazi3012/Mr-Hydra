@@ -1,10 +1,15 @@
-//! The `hydra` CLI binary (PRD section 4.12: `init`, `check`, `test`,
-//! `serve`, `approve`, `resolve`, `kill`, `log`).
+//! The `hydra` CLI binary (PRD §4.12).
 //!
-//! Phase 1.1: workspace skeleton only — placeholders so the workspace
-//! builds. The real clap CLI lands in Phase 2.4; per PRD section 0,
-//! behavior is never invented ahead of its phase.
+//! Phase 2.4: thin entry point — parse argv with clap and dispatch
+//! through [`hydra_cli::run`], which maps every result to the §4.12
+//! exit codes (0 allow/ok, 1 deny/test-failure, 2 error, 3
+//! needs approval).
 
-fn main() {
-    println!("hydra (phase 1.1 skeleton — see HYDRA_PRD.md)");
+use std::process::ExitCode;
+
+use clap::Parser;
+use hydra_cli::{run, Cli};
+
+fn main() -> ExitCode {
+    run(Cli::parse())
 }
