@@ -428,12 +428,10 @@ fn test_missing_file_exits_2() {
 fn later_phase_commands_fail_closed_exit_2() {
     let dir = scratch_dir("stubs");
     init_ok(&dir);
-    // `resolve` landed in Phase 5 (no longer a stub); `run` (Phase 7)
-    // and `kill` (Phase 6) remain fail-closed stubs.
-    for (args, phase) in [
-        (vec!["run", "workflow.yaml"], "Phase 7"),
-        (vec!["kill", "worker-1"], "Phase 6"),
-    ] {
+    // `resolve` landed in Phase 5 and `kill` in Phase 6 (no longer
+    // stubs); `run` (Phase 7) remains the fail-closed stub.
+    {
+        let (args, phase) = (vec!["run", "workflow.yaml"], "Phase 7");
         let out = run_hydra(&dir, &args);
         assert_eq!(
             out.code, 2,
@@ -482,6 +480,38 @@ fn later_phase_commands_fail_closed_exit_2() {
 }
 
 #[test]
+fn kill_requires_chaos_daemon_and_valid_mode() {
+    let dir = scratch_dir("kill-gate");
+    init_ok(&dir);
+    // Phase 6.3: `kill` is real now — with no daemon running it must
+    // fail closed (exit 2) at the connection step, never a silent no-op.
+    let out = run_hydra(&dir, &["kill", "worker-1"]);
+    assert_eq!(out.code, 2, "kill without daemon must fail: {}", out.stderr);
+    assert!(
+        out.stderr.contains("cannot reach daemon"),
+        "kill must name the unreachable daemon: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("not implemented"),
+        "kill must no longer be a stub: {}",
+        out.stderr
+    );
+    // --mode is validated by clap before any daemon contact.
+    let out = run_hydra(&dir, &["kill", "worker-1", "--mode", "explode"]);
+    assert_eq!(
+        out.code, 2,
+        "kill --mode explode must be rejected: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("possible values") || out.stderr.contains("invalid value"),
+        "clap must name the bad mode: {}",
+        out.stderr
+    );
+}
+
+#[test]
 fn help_lists_every_command_and_check_help_states_stateless_caps() {
     let dir = scratch_dir("help");
     let out = run_hydra(&dir, &["--help"]);
@@ -511,6 +541,23 @@ fn help_lists_every_command_and_check_help_states_stateless_caps() {
         check_help.stdout.contains("--db"),
         "check help must mention --db: {}",
         check_help.stdout
+    );
+
+    let kill_help = run_hydra(&dir, &["kill", "--help"]);
+    assert_eq!(
+        kill_help.code, 0,
+        "stdout={} stderr={}",
+        kill_help.stdout, kill_help.stderr
+    );
+    assert!(
+        kill_help.stdout.contains("--mode"),
+        "kill help must mention --mode (§4.12): {}",
+        kill_help.stdout
+    );
+    assert!(
+        kill_help.stdout.contains("serve --chaos"),
+        "kill help must name the serve --chaos gate: {}",
+        kill_help.stdout
     );
 }
 

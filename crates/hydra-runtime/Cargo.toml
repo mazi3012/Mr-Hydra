@@ -24,6 +24,17 @@ hydra-store = { path = "../hydra-store" }
 # this crate consumes the validated `hydra_policy::Connector` enum.
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
+# Phase 6.1 spawn_guard (PRD §3.2, §5 Phase 6.1): FutureExt::catch_unwind.
+# Verified against the pinned futures-util 0.3.34 source (already in
+# Cargo.lock via hydra-server; the `std` feature providing
+# `catch_unwind` is on by default).
+futures-util = "0.3"
+# Phase 6.2 supervision jitter (full-jitter backoff draws). "=0.8.6" is
+# already pinned in Cargo.lock (hydra-cli/agentmesh tree) — no new version.
+rand = "=0.8.6"
+# Simulation times for the supervision failure window (§4.9). Same pin
+# as hydra-store; already in Cargo.lock.
+chrono = { version = "=0.4.44", default-features = false, features = ["clock", "std"] }
 # rustls only: `default-features = false` keeps reqwest's default
 # `native-tls` (openssl-sys) out of the static binary (§3.2/G5).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }

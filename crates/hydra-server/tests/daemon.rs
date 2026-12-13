@@ -3,6 +3,8 @@
 //! idempotency, T12 approval authorization + `approved` param no-op,
 //! T13 reject/expiry reservation release — plus §4.11 wire behavior
 //! (413, pagination, SSE follow, loopback refusal) over real TCP.
+//! Phase 6.3 adds the §4.12 chaos-kill gate (`chaos_injected` commit,
+//! panic caught by `spawn_guard`, daemon survives).
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use hydra_policy::{AgtAdapter, HydraConfig, Ruleset};
 use hydra_server::{
     is_loopback, is_uuidv7, new_id, router, serve_with_tick, AuthTokens, DaemonState,
 };
-use hydra_store::{EventStore, ReservationState, StoreOptions};
+use hydra_store::{parse_event_body, EventStore, ReservationState, StoreOptions};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -116,6 +118,10 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn build_state(dir: &Path) -> Arc<DaemonState> {
+    build_state_with_chaos(dir, false)
+}
+
+fn build_state_with_chaos(dir: &Path, chaos_enabled: bool) -> Arc<DaemonState> {
     let config = HydraConfig::parse(CONFIG_YAML).expect("fixture config must parse");
     let agt = AgtAdapter::load_from_yaml(AGT_YAML).expect("fixture AGT profile must load");
     let rules = Ruleset::parse(RULES_YAML, &config).expect("fixture rules must parse");
@@ -156,7 +162,7 @@ fn build_state(dir: &Path) -> Arc<DaemonState> {
         data_dir: dir.to_path_buf(),
         head_path: dir.join("head.json"),
         tokens: AuthTokens::new(AGENT.to_owned(), ADMIN.to_owned()),
-        chaos_enabled: false,
+        chaos_enabled,
         store: TokioMutex::new(store),
         executor: TokioMutex::new(executor),
     })
@@ -175,8 +181,12 @@ impl Daemon {
 }
 
 async fn start_daemon(tag: &str) -> Daemon {
+    start_daemon_with_chaos(tag, false).await
+}
+
+async fn start_daemon_with_chaos(tag: &str, chaos_enabled: bool) -> Daemon {
     let dir = scratch(tag);
-    let state = build_state(&dir);
+    let state = build_state_with_chaos(&dir, chaos_enabled);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral loopback");
@@ -833,4 +843,133 @@ async fn non_loopback_bind_refused_without_flag() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     handle.abort();
     let _ = handle.await;
+}
+
+async fn chaos_events(state: &DaemonState) -> Vec<(String, String, String)> {
+    let store = state.store.lock().await;
+    store
+        .read_all()
+        .expect("read events")
+        .iter()
+        .filter_map(|ev| {
+            let body = parse_event_body(&ev.body).ok()?;
+            if body.kind != "chaos_injected" {
+                return None;
+            }
+            let worker = body.data.get("worker")?.as_str()?.to_owned();
+            let mode = body.data.get("mode")?.as_str()?.to_owned();
+            Some((body.kind, worker, mode))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chaos_kill_disabled_returns_404_and_commits_nothing() {
+    let daemon = start_daemon("chaos-off").await;
+    let resp = request(
+        daemon.addr,
+        "POST",
+        "/v1/chaos/kill",
+        Some(ADMIN),
+        Some(r#"{"worker":"chaos-worker","mode":"panic"}"#),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 404, "disabled chaos must 404: {}", resp.body);
+    assert_eq!(resp.json()["error"], "not_found", "404: {}", resp.body);
+    assert!(
+        chaos_events(&daemon.state).await.is_empty(),
+        "disabled chaos must commit nothing"
+    );
+    daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chaos_kill_agent_token_forbidden_no_commit() {
+    let daemon = start_daemon_with_chaos("chaos-agent", true).await;
+    let resp = request(
+        daemon.addr,
+        "POST",
+        "/v1/chaos/kill",
+        Some(AGENT),
+        Some(r#"{"worker":"chaos-worker","mode":"panic"}"#),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 403, "agent token must 403: {}", resp.body);
+    assert!(
+        chaos_events(&daemon.state).await.is_empty(),
+        "403 must commit nothing"
+    );
+    daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chaos_kill_bad_mode_and_missing_worker_rejected_no_commit() {
+    let daemon = start_daemon_with_chaos("chaos-bad", true).await;
+    let bad_mode = request(
+        daemon.addr,
+        "POST",
+        "/v1/chaos/kill",
+        Some(ADMIN),
+        Some(r#"{"worker":"chaos-worker","mode":"explode"}"#),
+        None,
+    )
+    .await;
+    assert_eq!(bad_mode.status, 400, "bad mode must 400: {}", bad_mode.body);
+    let missing = request(
+        daemon.addr,
+        "POST",
+        "/v1/chaos/kill",
+        Some(ADMIN),
+        Some(r#"{"mode":"panic"}"#),
+        None,
+    )
+    .await;
+    assert_eq!(
+        missing.status, 400,
+        "missing worker must 400: {}",
+        missing.body
+    );
+    assert!(
+        chaos_events(&daemon.state).await.is_empty(),
+        "rejections must commit nothing"
+    );
+    daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chaos_kill_panic_returns_200_commits_event_and_daemon_survives() {
+    let daemon = start_daemon_with_chaos("chaos-panic", true).await;
+    let resp = request(
+        daemon.addr,
+        "POST",
+        "/v1/chaos/kill",
+        Some(ADMIN),
+        Some(r#"{"worker":"chaos-worker","mode":"panic"}"#),
+        None,
+    )
+    .await;
+    // A panic injected inline would drop the connection (status 0);
+    // through spawn_guard the handler returns a real 200 (T18).
+    assert_eq!(
+        resp.status, 200,
+        "panic chaos must return 200 (guarded): {}",
+        resp.body
+    );
+    let events = chaos_events(&daemon.state).await;
+    assert_eq!(
+        events,
+        vec![(
+            "chaos_injected".to_owned(),
+            "chaos-worker".to_owned(),
+            "panic".to_owned()
+        )],
+        "chaos_injected{{worker,mode}} must be committed before the fault"
+    );
+    // Daemon survival: normal traffic still works after the panic.
+    let ok = post_payment(daemon.addr, "chaos-after-panic", 100).await;
+    assert_eq!(ok.status, 200, "daemon must survive: {}", ok.body);
+    assert_eq!(decision_of(&ok), "allow", "post-panic payment: {}", ok.body);
+    daemon.stop();
 }
