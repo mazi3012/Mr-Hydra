@@ -26,7 +26,8 @@ pub use replay::{
     RunRecord, BODY_FIELDS, DATA_FIELDS, SCHEMA_VERSION,
 };
 pub use store::{
-    append_approval, append_decision, parse_window_secs, ApprovalOutcome, CapReservationSpec,
-    DecisionAppend, EventStore, NewEvent, ReadonlyStore, StoreOptions, StoredEvent,
+    append_approval, append_decision, append_resolve, parse_window_secs, ApprovalOutcome,
+    CapReservationSpec, DecisionAppend, EventStore, NewEvent, ReadonlyStore, StoreOptions,
+    StoredEvent,
 };
 pub use verify::{verify_chain, FailureKind, VerifyFailure, VerifyReport};

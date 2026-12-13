@@ -2,10 +2,10 @@
 //!
 //! Phase 2.4 implements the stateless CLI surface (PRD §4.12):
 //! `init`, `check`, and `test`. Phase 3 adds stateful `check --db`
-//! and `log`; Phase 4 adds `serve`, `approve`, and `reject`. Later
-//! commands (`resolve`, `run`, `kill`) exist as fail-closed stubs
-//! that exit 2 and name the owning phase — behavior is never
-//! invented ahead of its phase (PRD §0).
+//! and `log`; Phase 4 adds `serve`, `approve`, and `reject`;
+//! Phase 5 adds `resolve`. Later commands (`run`, `kill`) exist as
+//! fail-closed stubs that exit 2 and name the owning phase —
+//! behavior is never invented ahead of its phase (PRD §0).
 //!
 //! **Exit codes (PRD §4.12):** `check` exits 0 (allow), 1 (deny), 2
 //! (error), 3 (needs approval). `init`/`test`/`serve`/`approve`/
@@ -145,7 +145,7 @@ pub enum Command {
         #[arg(long, value_name = "TEXT")]
         note: Option<String>,
     },
-    /// Settle a `needs_reconciliation` run (Phase 5 — not yet built).
+    /// Settle a `needs_reconciliation` run (§4.12).
     Resolve {
         /// Run id to resolve.
         #[arg(value_name = "RUN_ID")]
@@ -1155,6 +1155,35 @@ fn cmd_reject(config_path: &Path, run_id: &str, note: &Option<String>) -> Result
     )))
 }
 
+/// `hydra resolve <run_id> --outcome <succeeded|failed> --note <text>`
+/// (§4.12): settle a `needs_reconciliation` run. Both flags required
+/// (clap enforces presence); the daemon re-validates (§4.11).
+fn cmd_resolve(
+    config_path: &Path,
+    run_id: &str,
+    outcome: &str,
+    note: &str,
+) -> Result<u8, CliError> {
+    if outcome != "succeeded" && outcome != "failed" {
+        return Err(msg(format!(
+            "resolve outcome must be succeeded|failed, got {outcome:?}"
+        )));
+    }
+    let config = HydraConfig::load_from_file(config_path)?;
+    let token = admin_token(config.data_dir())?;
+    let addr = config.listen();
+    let body = serde_json::json!({"outcome": outcome, "note": note});
+    let path = format!("/v1/runs/{run_id}/resolve");
+    let (status, resp_body) = http_post_json(addr, &path, &token, &body)?;
+    if (200..300).contains(&status) {
+        println!("resolved {run_id} as {outcome}");
+        return Ok(exit::OK);
+    }
+    Err(msg(format!(
+        "resolve refused by daemon (HTTP {status}): {resp_body}"
+    )))
+}
+
 /// Fail-closed stub for commands owned by later phases (PRD §0).
 fn unimplemented(command: &str, phase: &str) -> CliError {
     msg(format!(
@@ -1182,7 +1211,11 @@ pub fn dispatch(cli: &Cli) -> Result<u8, CliError> {
         } => cmd_serve(&resolve_config_path(cli), *chaos, *allow_insecure_listen),
         Command::Approve { run_id, hash } => cmd_approve(&resolve_config_path(cli), run_id, hash),
         Command::Reject { run_id, note } => cmd_reject(&resolve_config_path(cli), run_id, note),
-        Command::Resolve { .. } => Err(unimplemented("resolve", "Phase 5")),
+        Command::Resolve {
+            run_id,
+            outcome,
+            note,
+        } => cmd_resolve(&resolve_config_path(cli), run_id, outcome, note),
         Command::Run { .. } => Err(unimplemented("run", "Phase 7")),
         Command::Log { follow, db, action } => {
             let stack = load_stack(&resolve_config_path(cli))?;
