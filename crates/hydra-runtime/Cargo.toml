@@ -12,4 +12,18 @@ description = "Intent/result executor, in-process connectors (mock, http_webhook
 hydra-core = { path = "../hydra-core" }
 hydra-policy = { path = "../hydra-policy" }
 hydra-store = { path = "../hydra-store" }
-# Phase 4/5 adds tokio, futures, async-trait, reqwest (rustls) per PRD section 3.2.
+# tokio lands in Phase 4 (daemon); async-trait/futures/reqwest for the
+# connector runtime used in Phase 5 (PRD section 3.2).
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+futures = "0.3"
+futures-util = "0.3"
+reqwest = { version = "0.12", features = ["rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "1"
+
+[dev-dependencies]
+# Failpoint harness for crash testing (PRD 5.4 / T14-T17).
+hex = "0.4"
