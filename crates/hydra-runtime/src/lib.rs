@@ -1,20 +1,29 @@
 //! `hydra-runtime` — intent -> execute -> result protocol, in-process
-//! connectors (`mock`, `http_webhook`), crash recovery, and (later
-//! phases) `spawn_guard` supervision and workflows.
+//! connectors (`mock`, `http_webhook`), crash recovery, `spawn_guard`
+//! supervision (Phase 6), and (later phases) workflows.
 //!
 //! Phase 5 implements the Connector trait and the safe execution
-//! protocol (PRD §4.9–§4.12, §5.1–§5.4). No external `hydra-head-*`
-//! processes exist in v1 (§1.2).
+//! protocol (PRD §4.9–§4.12, §5.1–§5.4). Phase 6.1 adds `spawn_guard`
+//! (`FutureExt::catch_unwind` over spawned workers, T18). No external
+//! `hydra-head-*` processes exist in v1 (§1.2).
 
 pub mod connector;
 pub mod executor;
 pub mod http_webhook;
 pub mod mock;
+pub mod spawn_guard;
+pub mod supervision;
 
 pub use connector::{build_connector, Connector, ConnectorError, Outcome};
 pub use executor::{idempotency_key, ExecuteConfig, ExecutionError, Executor};
 pub use http_webhook::HttpWebhookConnector;
 pub use mock::MockConnector;
+pub use spawn_guard::{guarded, run_guarded, spawn_guard, GuardError};
+pub use supervision::{
+    record_worker_failure, run_supervised, run_supervised_with_retry, BackoffPolicy,
+    FailureDisposition, FailureTracker, SupervisedOutcome, WorkerFailure, WorkerResult,
+    FAILURE_WINDOW_SECS, MAX_FAILURES_IN_WINDOW,
+};
 
 // Re-export for convenience of downstream crates
 pub use hydra_core::ActionRequest;

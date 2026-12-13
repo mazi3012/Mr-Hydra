@@ -3,15 +3,17 @@
 //! Phase 2.4 implements the stateless CLI surface (PRD §4.12):
 //! `init`, `check`, and `test`. Phase 3 adds stateful `check --db`
 //! and `log`; Phase 4 adds `serve`, `approve`, and `reject`;
-//! Phase 5 adds `resolve`. Later commands (`run`, `kill`) exist as
-//! fail-closed stubs that exit 2 and name the owning phase —
+//! Phase 5 adds `resolve`; Phase 6 adds `kill` (§4.12 chaos tooling,
+//! gated behind `serve --chaos`). The later `run` command remains a
+//! fail-closed stub that exits 2 and names the owning phase —
 //! behavior is never invented ahead of its phase (PRD §0).
 //!
 //! **Exit codes (PRD §4.12):** `check` exits 0 (allow), 1 (deny), 2
 //! (error), 3 (needs approval). `init`/`test`/`serve`/`approve`/
-//! `reject` exit 0 on success and 2 on error (fail closed);
-//! `test` exits 1 when any case fails. The not-yet-built commands
-//! exit 2. `hydra --help` / `--version` use clap's standard codes.
+//! `reject`/`resolve`/`kill` exit 0 on success and 2 on error (fail
+//! closed); `test` exits 1 when any case fails. The not-yet-built
+//! `run` command exits 2. `hydra --help` / `--version` use clap's
+//! standard codes.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -180,11 +182,15 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<LogCommand>,
     },
-    /// Inject a worker panic/crash (Phase 6 — requires `serve --chaos`).
+    /// Inject a worker panic/crash (requires `serve --chaos`, §4.12).
     Kill {
         /// Worker name to fault.
         #[arg(value_name = "WORKER")]
         worker: String,
+        /// Fault mode: `panic` (default, daemon survives) or `crash`
+        /// (process exits after the `chaos_injected` commit).
+        #[arg(long, value_name = "MODE", value_parser = ["panic", "crash"], default_value = "panic")]
+        mode: String,
     },
 }
 
@@ -1067,9 +1073,9 @@ fn admin_token(data_dir: &Path) -> Result<String, CliError> {
         })
 }
 
-/// Minimal plaintext HTTP/1.1 client for the admin approval
-/// endpoints (the daemon is loopback plaintext by default, §4.11 —
-/// no HTTP client dependency is added).
+/// Minimal plaintext HTTP/1.1 client for the admin endpoints
+/// (approval/resolve/chaos-kill; the daemon is loopback plaintext by
+/// default, §4.11 — no HTTP client dependency is added).
 fn http_post_json(
     addr: std::net::SocketAddr,
     path: &str,
@@ -1184,6 +1190,39 @@ fn cmd_resolve(
     )))
 }
 
+/// `hydra kill <worker> [--mode panic|crash]` (§4.12, Phase 6.3):
+/// POST `{worker, mode}` to the daemon's chaos endpoint with the
+/// admin token. Without `--chaos` the daemon answers 404 and this
+/// exits 2; a successful injection commits `chaos_injected` before
+/// the worker is faulted (panic → daemon survives via `spawn_guard`;
+/// crash → process exits after the commit).
+fn cmd_kill(config_path: &Path, worker: &str, mode: &str) -> Result<u8, CliError> {
+    if mode != "panic" && mode != "crash" {
+        return Err(msg(format!("kill mode must be panic|crash, got {mode:?}")));
+    }
+    if worker.is_empty() {
+        return Err(msg("kill worker name must not be empty"));
+    }
+    let config = HydraConfig::load_from_file(config_path)?;
+    let token = admin_token(config.data_dir())?;
+    let addr = config.listen();
+    let body = serde_json::json!({"worker": worker, "mode": mode});
+    let (status, resp_body) = http_post_json(addr, "/v1/chaos/kill", &token, &body)?;
+    if (200..300).contains(&status) {
+        println!("chaos injected: worker {worker} mode {mode}");
+        return Ok(exit::OK);
+    }
+    if status == 404 {
+        return Err(msg(format!(
+            "chaos kill refused by daemon (HTTP 404): {resp_body} \
+             (start the daemon with `hydra serve --chaos`)"
+        )));
+    }
+    Err(msg(format!(
+        "chaos kill refused by daemon (HTTP {status}): {resp_body}"
+    )))
+}
+
 /// Fail-closed stub for commands owned by later phases (PRD §0).
 fn unimplemented(command: &str, phase: &str) -> CliError {
     msg(format!(
@@ -1226,7 +1265,7 @@ pub fn dispatch(cli: &Cli) -> Result<u8, CliError> {
                 None => cmd_log_tail(&stack, db.clone(), *follow),
             }
         }
-        Command::Kill { .. } => Err(unimplemented("kill", "Phase 6")),
+        Command::Kill { worker, mode } => cmd_kill(&resolve_config_path(cli), worker, mode),
     }
 }
 

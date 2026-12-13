@@ -19,9 +19,19 @@
 //! the fence checks against the live `ReplayState` and against the
 //! in-memory `next_attempt` override (set when an `Unknown` result
 //! advanced the run without a new intent). T17's timed-out-attempt-1
-//! scenario is covered by the fence + the unit tests; Phase 6
-//! supervision (background workers) re-checks the same fence from
+//! scenario is covered by the fence + the unit tests; Phase 6.2
+//! supervision (`crate::supervision`) re-checks the same fence from
 //! spawned tasks.
+//!
+//! **Supervision (Phase 6.2, §4.9):** the connector call runs under
+//! the `spawn_guard` panic guard inside the per-call deadline. A
+//! panicking or hung worker is dropped cleanly (T20), recorded as a
+//! §4.8 `worker_failed` event (rolling 60 s count), and settles
+//! `unknown` like a timeout (T17) — unless it was the 5th failure
+//! in 60 s, which transitions the run to `dead_letter` in the same
+//! batch (T19) and supersedes the `unknown` settle. The executor
+//! never sleeps under the lock: the jittered backoff delay is
+//! computed and exposed via [`Executor::pending_backoff`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,6 +42,11 @@ use hydra_store::{EventStore, NewEvent, StoreError};
 use serde_json::{Map, Value};
 
 use crate::connector::{Connector, Outcome};
+use crate::spawn_guard::run_guarded;
+use crate::supervision::{
+    record_worker_failure, run_supervised, BackoffPolicy, FailureDisposition, FailureTracker,
+    WorkerResult,
+};
 
 /// `idempotency_key = SHA-256(run_id + ":" + step_id)` (§4.9 step 2).
 /// Direct (non-workflow) actions have no step id: `step_id` is the
@@ -44,14 +59,21 @@ pub fn idempotency_key(run_id: &str, step_id: Option<&str>) -> String {
 /// Executor tuning.
 #[derive(Debug, Clone)]
 pub struct ExecuteConfig {
-    /// Per-execution deadline; a connector exceeding it is `Unknown`.
+    /// Per-execution deadline; a connector exceeding it is abandoned
+    /// as a supervision failure (T20) and settles `Unknown` (T17),
+    /// unless the restart budget is exhausted (`dead_letter`, T19).
     pub timeout: Duration,
+    /// Supervision policy (§4.9/Phase 6.2): jittered backoff + the
+    /// 5-failures/60 s `dead_letter` budget, applied to panics and
+    /// deadline expiries of the connector worker.
+    pub supervision: BackoffPolicy,
 }
 
 impl Default for ExecuteConfig {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30),
+            supervision: BackoffPolicy::default(),
         }
     }
 }
@@ -103,6 +125,16 @@ pub struct Executor {
     /// and derive `run.attempt + 1` from the store on each execute,
     /// so this map only carries the override between calls.
     next_attempt: HashMap<String, i64>,
+    /// Rolling-60 s supervision failures per run (§4.9): the
+    /// in-memory mirror of the committed `worker_failed` events
+    /// ([`FailureTracker`]); the log scan in
+    /// [`record_worker_failure`] stays authoritative.
+    failures: FailureTracker,
+    /// Jittered backoff computed for the most recent supervised
+    /// failure per run, exposed via [`Executor::pending_backoff`]
+    /// so callers can honor it without the executor sleeping under
+    /// the store lock.
+    pending_backoff: HashMap<String, Duration>,
     config: ExecuteConfig,
 }
 
@@ -118,6 +150,8 @@ impl Executor {
             connectors,
             connector_names,
             next_attempt: HashMap::new(),
+            failures: FailureTracker::new(),
+            pending_backoff: HashMap::new(),
             config,
         }
     }
@@ -132,6 +166,36 @@ impl Executor {
     #[must_use]
     pub fn connector_name_for(&self, action_type: &str) -> Option<&str> {
         self.connector_names.get(action_type).map(String::as_str)
+    }
+
+    /// The jittered backoff computed for `run_id`'s most recent
+    /// supervised failure (§4.9/Phase 6.2), if any. Cleared when the
+    /// run next completes (`Success`/`Failed` settle) or when its
+    /// failure budget exhausts (`dead_letter`). This executor never
+    /// sleeps under the store lock — honoring the delay (e.g.
+    /// between background retries) is the caller's job; see
+    /// [`crate::run_supervised_with_retry`].
+    #[must_use]
+    pub fn pending_backoff(&self, run_id: &str) -> Option<Duration> {
+        self.pending_backoff.get(run_id).copied()
+    }
+
+    /// Failures for `run_id` inside the rolling 60 s window (in-
+    /// memory mirror; the committed log is authoritative).
+    #[must_use]
+    pub fn failures_in_window(&self, run_id: &str, now: chrono::DateTime<chrono::Utc>) -> u64 {
+        self.failures.failures_in_window(run_id, now)
+    }
+
+    /// Rebuild the in-memory failure mirror from the committed log.
+    /// Call after open/recovery so a restarted daemon keeps the
+    /// §4.9 budget honest.
+    ///
+    /// # Errors
+    /// Store read faults fail closed.
+    pub fn rebuild_failure_tracker(&mut self, store: &EventStore) -> Result<(), ExecutionError> {
+        self.failures.rebuild(store)?;
+        Ok(())
     }
 }
 impl Executor {
@@ -301,15 +365,37 @@ impl Executor {
                 current,
             });
         }
-        let outcome =
-            match tokio::time::timeout(self.config.timeout, connector.execute(&action, &key)).await
-            {
-                Ok(o) => o,
-                Err(_elapsed) => Outcome::Unknown(format!(
-                    "connector execution timed out after {:?}",
+        // -- Step 3b: supervised invoke (Phase 6.2, §4.9) ---------------
+        // The connector runs under the spawn_guard panic guard inside
+        // the per-call step deadline. A panic or a hung worker is
+        // dropped cleanly (T20) instead of unwinding into the caller.
+        let worker = self
+            .connector_names
+            .get(&action_type)
+            .cloned()
+            .unwrap_or_else(|| action_type.clone());
+        let inner_worker = worker.clone();
+        let inner_key = key.clone();
+        let supervised = run_supervised(worker.clone(), self.config.timeout, async move {
+            run_guarded(inner_worker, connector.execute(&action, &inner_key)).await
+        })
+        .await;
+        let (outcome, failure_error) = match supervised {
+            WorkerResult::Completed(Ok(o)) => (o, None),
+            WorkerResult::Completed(Err(crate::GuardError::Panicked { message, .. })) => (
+                Outcome::Unknown(format!("connector panicked: {message}")),
+                Some(format!("worker {worker:?} panicked: {message}")),
+            ),
+            WorkerResult::Panicked { error } => (Outcome::Unknown(error.clone()), Some(error)),
+            WorkerResult::DeadlineExceeded { error } => {
+                let mut recorded = error.clone();
+                recorded.push_str(&format!(
+                    "; connector execution timed out after {:?}",
                     self.config.timeout
-                )),
-            };
+                ));
+                (Outcome::Unknown(recorded.clone()), Some(recorded))
+            }
+        };
         crate::failpoint!("after_side_effect");
 
         // -- Step 4: fence + commit result batch -----------------------
@@ -320,6 +406,43 @@ impl Executor {
                 attempt,
                 current,
             });
+        }
+        if let Some(error) = &failure_error {
+            // Record the supervision failure (§4.8 worker_failed).
+            // At the 5th failure in 60 s the run dead-letters itself
+            // (T19) and the unknown settle below is superseded — the
+            // PRD table's dead_letter row carries no
+            // result_recorded, and result replay requires
+            // `executing`.
+            let disposition = record_worker_failure(
+                store,
+                &mut self.failures,
+                &self.config.supervision,
+                &crate::supervision::WorkerFailure {
+                    worker: worker.clone(),
+                    run_id: run_id.to_owned(),
+                    attempt,
+                    error: error.clone(),
+                    from_state: RunState::Executing,
+                },
+            )?;
+            match disposition {
+                FailureDisposition::RetryAfter {
+                    delay,
+                    failure_count_60s: _,
+                } => {
+                    self.pending_backoff.insert(run_id.to_owned(), delay);
+                }
+                FailureDisposition::DeadLettered { .. } => {
+                    self.pending_backoff.remove(run_id);
+                    return Ok(outcome);
+                }
+            }
+        } else {
+            // Completed attempt: the worker recovered — clear the
+            // supervision bookkeeping for this run.
+            self.failures.reset(run_id);
+            self.pending_backoff.remove(run_id);
         }
         let batch = result_batch(store, run_id, attempt, &key, &outcome);
         store.append(batch)?;
@@ -890,6 +1013,7 @@ mod tests {
             HashMap::new(),
             ExecuteConfig {
                 timeout: Duration::from_millis(50),
+                supervision: BackoffPolicy::default(),
             },
         );
         let o1 = exec

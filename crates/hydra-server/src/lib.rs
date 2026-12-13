@@ -878,8 +878,10 @@ fn sse_events_response(state: Arc<DaemonState>, after_seq: i64) -> Response {
 }
 
 /// `POST /v1/chaos/kill` (admin, `--chaos` only): commit
-/// `chaos_injected` then fault (§4.12). Panic mode unwinds (daemon
-/// survives for Phase 6); crash mode exits the process.
+/// `chaos_injected` then fault (§4.12, Phase 6.3). Panic mode faults
+/// a detached `spawn_guard` worker and returns `200` — the guard
+/// catches the panic, so the daemon survives (T18). Crash mode exits
+/// the process after the commit, so no response can be sent.
 async fn post_chaos_kill(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -923,7 +925,24 @@ async fn post_chaos_kill(
             .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
     }
     match mode.as_str() {
-        "panic" => panic!("chaos kill injected panic for worker {worker}"),
+        "panic" => {
+            // Fault the named worker in a detached guarded task so the
+            // panic is caught by spawn_guard (T18) and this handler can
+            // still return 200; the daemon keeps serving (§4.12).
+            let handle = hydra_runtime::spawn_guard(worker.clone(), async move {
+                panic!("chaos kill injected panic for worker {worker}")
+            });
+            // Observe the caught panic (and log it) without blocking
+            // the response on process exit — panic mode must not die.
+            tokio::spawn(async move {
+                match handle.await {
+                    Ok(Err(e)) => warn!("chaos worker faulted as injected: {e}"),
+                    Ok(Ok(())) => warn!("chaos worker completed without faulting"),
+                    Err(e) => warn!("chaos worker task was cancelled/joined in error: {e}"),
+                }
+            });
+            Ok(StatusCode::OK)
+        }
         _ => std::process::exit(1),
     }
 }
