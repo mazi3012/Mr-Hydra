@@ -1,6 +1,6 @@
 # 0004: Phase 3 persistent store, signed audit chain, and `hydra log`
 
-- **Status:** Implemented on `feat/phase3-sqlite-audit-store`, pending owner review (2026-12-12)
+- **Status:** Implemented on `feat/phase3-sqlite-audit-store`; merged via PR #20 (2026-12-12 decision; merge confirmed 2026-12-14)
 - **Date:** 2026-12-12
 - **Supersedes:** 0003 decision 3 (`log --verify` flag form) and decision 2's `log`/`check --db` stubs. **Related:** PRD §4.7 (caps), §4.8 (store/audit), §4.9 (run states), §4.12 (CLI), §5.3 (Phase 3 scope); 0003; branch `feat/phase3-sqlite-audit-store`.
 
