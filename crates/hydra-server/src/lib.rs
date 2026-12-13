@@ -206,6 +206,21 @@ pub struct ApprovalResponse {
     pub action_hash: String,
 }
 
+/// `POST /v1/runs/{run_id}/resolve` body (§4.11): admin settles a
+/// `needs_reconciliation` run. Both fields required (§4.12 CLI).
+#[derive(Deserialize)]
+pub struct ResolveRequest {
+    pub outcome: String,
+    pub note: String,
+}
+
+#[derive(Serialize)]
+pub struct ResolveResponse {
+    pub status: String,
+    pub run_id: String,
+    pub outcome: String,
+}
+
 #[derive(Serialize)]
 pub struct RunResponse {
     pub run_id: String,
@@ -234,6 +249,9 @@ pub struct DaemonState {
     pub tokens: AuthTokens,
     pub chaos_enabled: bool,
     pub store: Mutex<EventStore>,
+    /// Safe-execution engine (§4.9): connectors keyed by action type.
+    /// Behind its own mutex because `execute_run` needs `&mut`.
+    pub executor: Mutex<hydra_runtime::Executor>,
 }
 
 #[derive(Error, Debug)]
@@ -254,6 +272,10 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("execution error: {0}")]
+    Execution(#[from] hydra_runtime::ExecutionError),
+    #[error("connector error: {0}")]
+    Connector(#[from] hydra_runtime::ConnectorError),
     #[error("message: {0}")]
     Message(String),
 }
@@ -275,6 +297,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/v1/actions", post(post_actions))
         .route("/v1/runs/{run_id}", get(get_run))
         .route("/v1/runs/{run_id}/approval", post(post_approval))
+        .route("/v1/runs/{run_id}/resolve", post(post_resolve))
         .route("/v1/events", get(get_events))
         .route("/v1/chaos/kill", post(post_chaos_kill))
         .layer(TraceLayer::new_for_http())
@@ -509,6 +532,20 @@ async fn post_actions(
         }
     }
 
+    // Safe execution (§4.9/Phase 5): an `allow` decision executes
+    // synchronously under the same single-writer lock hold, so the
+    // intent->execute->result protocol is atomic w.r.t. other
+    // writers. Execution faults fail closed: the decision is already
+    // persisted, but no result commits on the error path and the run
+    // stays `executing` for startup recovery to settle.
+    if final_decision == hydra_core::Decision::Allow {
+        let mut executor = state.executor.lock().await;
+        executor
+            .execute_run(&mut store, &run_id)
+            .await
+            .map_err(|e| server_err_to_response(ServerError::Execution(e)))?;
+    }
+
     ok_response(
         final_decision,
         &final_rule_id,
@@ -663,6 +700,17 @@ async fn post_approval(
     )
     .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
 
+    // Safe execution (§4.9): a granted approval resumes execution in
+    // the same request (run is now `approved`; the executor commits
+    // intent from there). Reject never executes.
+    if payload.approve {
+        let mut executor = state.executor.lock().await;
+        executor
+            .execute_run(&mut store, &run_id)
+            .await
+            .map_err(|e| server_err_to_response(ServerError::Execution(e)))?;
+    }
+
     Ok(Json(ApprovalResponse {
         status: if payload.approve {
             "approved"
@@ -672,6 +720,48 @@ async fn post_approval(
         .to_owned(),
         run_id,
         action_hash: stored_hash,
+    }))
+}
+
+/// `POST /v1/runs/{run_id}/resolve` (admin): settle a
+/// `needs_reconciliation` run (§4.9/§4.11). Body
+/// `{outcome: "succeeded"|"failed", note}` — both required.
+/// Agent token -> 403. Wrong state -> 409; unknown run -> 404.
+async fn post_resolve(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(run_id): AxumPath<String>,
+    Json(payload): Json<ResolveRequest>,
+) -> ApiResult<Json<ResolveResponse>> {
+    require_role(&headers, &state.tokens, Role::Admin)?;
+    if payload.outcome != "succeeded" && payload.outcome != "failed" {
+        return Err(err_400(
+            "`outcome` must be \"succeeded\" or \"failed\"",
+            "invalid_outcome",
+        ));
+    }
+    if payload.note.trim().is_empty() {
+        return Err(err_400("`note` is required", "invalid_body"));
+    }
+    let mut store = state.store.lock().await;
+    let rec = store
+        .state()
+        .runs
+        .get(&run_id)
+        .cloned()
+        .ok_or_else(|| err_404(&format!("run {run_id} not found")))?;
+    if rec.state != hydra_core::RunState::NeedsReconciliation {
+        return Err(err_409(
+            "run not in needs_reconciliation",
+            "illegal_state_transition",
+        ));
+    }
+    hydra_store::append_resolve(&mut store, &run_id, &payload.outcome, &payload.note)
+        .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+    Ok(Json(ResolveResponse {
+        status: "resolved".to_owned(),
+        run_id,
+        outcome: payload.outcome,
     }))
 }
 
@@ -898,8 +988,52 @@ fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Build the connector registry from `hydra.yaml`: one runtime
+/// connector per configured connector, keyed by action type (each
+/// action maps to its connector name). Construction fails startup on
+/// a missing webhook secret (§4.2 startup load) or an `llm` connector
+/// referenced by an action (Phase 7 owns those).
+fn build_executor(
+    config: &HydraConfig,
+    data_dir: &Path,
+) -> Result<hydra_runtime::Executor, ServerError> {
+    let ledger_dir = data_dir.join("ledger");
+    let mut by_name: std::collections::HashMap<String, Arc<dyn hydra_runtime::Connector>> =
+        std::collections::HashMap::new();
+    for name in config.connector_names() {
+        let cfg = config
+            .connector(name)
+            .expect("name came from connector_names");
+        let connector = hydra_runtime::build_connector(cfg, &ledger_dir)?;
+        by_name.insert(name.clone(), Arc::from(connector));
+    }
+    let mut connectors: std::collections::HashMap<String, Arc<dyn hydra_runtime::Connector>> =
+        std::collections::HashMap::new();
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for action_type in config.action_types() {
+        let action = config
+            .registered_action(action_type)
+            .expect("name came from action_types");
+        let connector = by_name.get(&action.connector).cloned().ok_or_else(|| {
+            ServerError::Message(format!(
+                "action {action_type:?} references unknown connector {:?}",
+                action.connector
+            ))
+        })?;
+        connectors.insert(action_type.clone(), connector);
+        names.insert(action_type.clone(), action.connector.clone());
+    }
+    Ok(hydra_runtime::Executor::new(
+        connectors,
+        names,
+        hydra_runtime::ExecuteConfig::default(),
+    ))
+}
+
 /// Build daemon state: load the full policy stack (T05 abort on any
-/// failure), tokens, signing key, and open the single-writer store.
+/// failure), tokens, signing key, open the single-writer store, build
+/// connectors (§4.2 — missing secrets abort startup), and run crash
+/// recovery over orphaned intents (§4.9/Phase 5.3) before serving.
 pub fn bootstrap(
     config: HydraConfig,
     chaos_enabled: bool,
@@ -910,12 +1044,26 @@ pub fn bootstrap(
     let head_path = config.head_path().to_path_buf();
     let signing = load_signing_key(&data_dir)?;
     let tokens = load_tokens(&data_dir)?;
-    let store = EventStore::open(StoreOptions {
+    let mut store = EventStore::open(StoreOptions {
         db_path: data_dir.join("state.db"),
         head_path: head_path.clone(),
         lock_dir: data_dir.clone(),
         signing: signing.clone(),
     })?;
+    let mut executor = build_executor(&config, &data_dir)?;
+    // Crash recovery (§4.9): settle intents without results before
+    // the daemon accepts traffic. Synchronous block_on with a fresh
+    // runtime would nest awkwardly inside callers' runtimes, so run
+    // it on a dedicated current-thread runtime.
+    let recovered = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| ServerError::Message(format!("failed to build recovery runtime: {e}")))?
+        .block_on(executor.recover_orphans(&mut store))
+        .map_err(ServerError::Execution)?;
+    if recovered > 0 {
+        info!("crash recovery settled {recovered} orphaned intent(s)");
+    }
     Ok(Arc::new(DaemonState {
         config,
         agt,
@@ -926,6 +1074,7 @@ pub fn bootstrap(
         tokens,
         chaos_enabled,
         store: Mutex::new(store),
+        executor: Mutex::new(executor),
     }))
 }
 

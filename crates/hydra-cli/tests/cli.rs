@@ -428,11 +428,9 @@ fn test_missing_file_exits_2() {
 fn later_phase_commands_fail_closed_exit_2() {
     let dir = scratch_dir("stubs");
     init_ok(&dir);
+    // `resolve` landed in Phase 5 (no longer a stub); `run` (Phase 7)
+    // and `kill` (Phase 6) remain fail-closed stubs.
     for (args, phase) in [
-        (
-            vec!["resolve", "run-1", "--outcome", "failed", "--note", "x"],
-            "Phase 5",
-        ),
         (vec!["run", "workflow.yaml"], "Phase 7"),
         (vec!["kill", "worker-1"], "Phase 6"),
     ] {
@@ -448,6 +446,30 @@ fn later_phase_commands_fail_closed_exit_2() {
             out.stderr
         );
     }
+    // Phase 5: `resolve` is real now — with no daemon running it must
+    // fail closed (exit 2) at the connection step, never a silent no-op.
+    let out = run_hydra(
+        &dir,
+        &["resolve", "run-1", "--outcome", "failed", "--note", "x"],
+    );
+    assert_eq!(
+        out.code, 2,
+        "resolve without daemon must fail: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("cannot reach daemon"),
+        "resolve must name the unreachable daemon: {}",
+        out.stderr
+    );
+    // Both flags are required (§4.12): clap rejects a bare outcome.
+    let out = run_hydra(&dir, &["resolve", "run-1", "--outcome", "failed"]);
+    assert_eq!(
+        out.code, 2,
+        "resolve without --note must be rejected: {}",
+        out.stderr
+    );
+
     // Phase 3 decision (PRD §4.12): verify is a subcommand, so the old
     // `--verify` flag form is rejected by clap with exit 2.
     let out = run_hydra(&dir, &["log", "--verify"]);

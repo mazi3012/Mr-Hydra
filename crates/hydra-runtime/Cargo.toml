@@ -8,22 +8,28 @@ authors.workspace = true
 repository.workspace = true
 description = "Intent/result executor, in-process connectors (mock, http_webhook), spawn_guard supervision, static YAML workflows and LLM loop (PRD sections 5.1-7.3)"
 
+[features]
+# Phase 5 (§5.4): deterministic crash points inside the execution
+# protocol. Off by default; the T14-T17 process-termination tests
+# enable it via `--features failpoints` and drive the child harness
+# paths (`HYDRA_FAILPOINT` env var -> kill(pid, SIGKILL)).
+failpoints = []
+
 [dependencies]
 hydra-core = { path = "../hydra-core" }
 hydra-policy = { path = "../hydra-policy" }
 hydra-store = { path = "../hydra-store" }
-# tokio lands in Phase 4 (daemon); async-trait/futures/reqwest for the
-# connector runtime used in Phase 5 (PRD section 3.2).
+# Phase 5 connector runtime (PRD §3.2). `serde_yaml` is deliberately
+# absent: only `hydra-policy` may depend on it (§3.1 boundary rule) —
+# this crate consumes the validated `hydra_policy::Connector` enum.
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
-futures = "0.3"
-futures-util = "0.3"
-reqwest = { version = "0.12", features = ["rustls-tls-native-roots"] }
-serde = { version = "1", features = ["derive"] }
+# rustls only: `default-features = false` keeps reqwest's default
+# `native-tls` (openssl-sys) out of the static binary (§3.2/G5).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 serde_json = "1"
-serde_yaml = "0.9"
 thiserror = "1"
 
 [dev-dependencies]
-# Failpoint harness for crash testing (PRD 5.4 / T14-T17).
-hex = "0.4"
+# T16 test mutates the payloads row directly (same pin as hydra-store).
+rusqlite = { version = "=0.38.0", features = ["bundled"] }

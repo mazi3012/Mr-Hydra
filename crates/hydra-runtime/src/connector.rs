@@ -4,17 +4,26 @@
 //! and the side-effecting operation an agent requests. v1 ships two
 //! built-in in-process connectors: `mock` and `http_webhook`. No external
 //! `hydra-head-*` processes exist in v1 (deferred to v1.5, PRD §1.2).
+//!
+//! Construction consumes the validated [`hydra_policy::Connector`] enum
+//! (§4.2): `hydra-policy` is the only crate that may parse YAML (§3.1),
+//! so this crate never re-parses connector blocks.
 
+use std::fmt;
+use std::path::Path;
+
+use async_trait::async_trait;
 use hydra_core::ActionRequest;
 use serde_json::Value;
-use std::fmt;
 
 /// Outcome returned by a `Connector::execute` call.
 ///
 /// - `Success(v)` — the side effect completed successfully; `v` is any
 ///   JSON value the connector chooses to return (often a status or
 ///   acknowledgement). The executor commits `result_recorded` with
-///   `outcome: succeeded` and the returned value as `detail`.
+///   `outcome: succeeded` and `detail` = the value's string form (a
+///   JSON string verbatim, anything else compact-`serde_json` text;
+///   §4.8 requires `detail` to be a string).
 /// - `Failed(s)` — the side effect explicitly failed; `s` is a human-readable
 ///   reason. The executor commits `result_recorded` with
 ///   `outcome: failed` and `detail: s`.
@@ -44,8 +53,9 @@ impl fmt::Display for Outcome {
 /// The execution protocol (§4.9 steps 1–4) is:
 ///
 /// 1. Re-verify the stored payload SHA-256 equals the approved `action_hash`.
-/// 2. Commit an `intent_recorded` event containing `idempotency_key` and
-///    current `attempt`.
+/// 2. Commit an `intent_recorded` event containing
+///    `idempotency_key = SHA-256(run_id + ":" + step_id)` (empty step id
+///    for direct actions) and current `attempt`.
 /// 3. Verify `attempt` is still the run's current attempt, then invoke
 ///    `Connector::execute(&action_request, &idempotency_key)`.
 /// 4. Verify `attempt` is still current, then commit the `result_recorded`
@@ -53,8 +63,8 @@ impl fmt::Display for Outcome {
 ///
 /// `idempotent()` must return `true` iff the connector can safely be
 /// retried with the same idempotency key (the `mock` connector returns
-/// `true`; `http_webhook` returns `true` only when its config has
-/// `idempotent: true`).
+/// its configured `idempotent`; `http_webhook` likewise).
+#[async_trait]
 pub trait Connector: Send + Sync {
     /// Returns whether this connector is idempotent.
     ///
@@ -65,12 +75,14 @@ pub trait Connector: Send + Sync {
     /// retry.
     fn idempotent(&self) -> bool;
 
-    /// Execute the given action request, authenticated by the signing key.
+    /// Execute the given action request under the run's idempotency key.
     ///
-    /// The `key` parameter is the Ed25519 signing key used to verify the
-    /// action's `action_hash`. This is informational for the connector;
-    /// the actual `action_hash` verification is performed by the executor
-    /// before calling `execute`.
+    /// The `key` parameter (§4.9 step 2) is the execution idempotency
+    /// key `SHA-256(run_id + ":" + step_id)`: the connector must use
+    /// it to make retries with the same key safe (e.g. the
+    /// `Idempotency-Key` HTTP header, or a ledger lookup key). It is
+    /// **not** a signing key — `action_hash` verification is the
+    /// executor's job (§4.9 step 1), before `execute` is called.
     ///
     /// Returns the outcome of the side effect. The executor will only
     /// commit a result if the run's `attempt` has not advanced since this
@@ -78,41 +90,52 @@ pub trait Connector: Send + Sync {
     async fn execute(&self, action: &ActionRequest, key: &str) -> Outcome;
 }
 
-/// A convenience struct holding the configuration for a connector block
-/// as parsed from `hydra.yaml` (§4.2). Populated by `hydra-policy`.
-#[derive(Debug, Clone)]
-pub struct ConnectorConfig {
-    /// The concrete connector kind: `mock`, `http_webhook`, or `llm`.
-    pub kind: String,
-    /// Whether the connector is idempotent. Required for `mock` and
-    /// `http_webhook`; optional for `llm` (defaults to `mock`).
-    pub idempotent: bool,
-    /// Connector-specific fields. For `mock` this is empty; for
-    /// `http_webhook` it contains `url`, `secret_env`, and
-    /// `timeout_secs`; for `llm` it contains `adapter`, `base_url`,
-    /// `model`, and `api_key_env`.
-    pub fields: serde_yaml::Value,
-}
-
 /// Error type for connector construction / validation.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectorError {
-    #[error("unknown connector kind {0}")]
-    UnknownKind(String),
-    #[error("missing required field {0}")]
-    MissingField(String),
-    #[error("invalid field {0}")]
-    InvalidField(String),
+    #[error("connector {name:?} is an llm connector; llm adapters land in Phase 7 (PRD §4.13)")]
+    LlmNotYet { name: String },
+    #[error("webhook secret env var {0:?} is not set (loaded at startup, §4.2); refusing to build the connector")]
+    SecretEnvMissing(String),
+    #[error("connector io error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
-/// Create a `Connector` from its configured block (§4.2).
+/// Build the runtime [`Connector`] for one validated config block
+/// (§4.2 `connectors:`).
 ///
-/// Currently supports `mock` and `http_webhook`. Unknown kinds return
-/// `ConnectorError::UnknownKind`.
-pub fn build_connector(kind: &str, fields: serde_yaml::Value) -> Result<Box<dyn Connector>, ConnectorError> {
-    match kind {
-        "mock" => Ok(Box::new(MockConnector::new())),
-        "http_webhook" => HttpWebhookConnector::try_from_fields(fields).map(Box::new),
-        other => Err(ConnectorError::UnknownKind(other.to_owned())),
+/// `ledger_dir` is where `mock` ledgers live (`<data_dir>/ledger` for
+/// the daemon). The `http_webhook` bearer secret is loaded from its
+/// `secret_env` variable **here, at startup** (§4.2) — a missing secret
+/// is a construction error, never a per-execution `Unknown`.
+pub fn build_connector(
+    config: &hydra_policy::Connector,
+    ledger_dir: &Path,
+) -> Result<Box<dyn Connector>, ConnectorError> {
+    match config {
+        hydra_policy::Connector::Mock { idempotent, .. } => Ok(Box::new(
+            crate::mock::MockConnector::new(ledger_dir.to_path_buf(), *idempotent),
+        )),
+        hydra_policy::Connector::HttpWebhook {
+            idempotent,
+            url,
+            secret_env,
+            timeout_secs,
+            ..
+        } => {
+            let secret = std::env::var(secret_env)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ConnectorError::SecretEnvMissing(secret_env.clone()))?;
+            Ok(Box::new(crate::http_webhook::HttpWebhookConnector::new(
+                url.clone(),
+                *idempotent,
+                secret,
+                *timeout_secs,
+            )))
+        }
+        hydra_policy::Connector::Llm { name, .. } => {
+            Err(ConnectorError::LlmNotYet { name: name.clone() })
+        }
     }
 }

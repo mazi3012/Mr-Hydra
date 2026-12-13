@@ -937,3 +937,67 @@ pub fn append_decision(
 ) -> Result<Vec<StoredEvent>, StoreError> {
     store.append_decision(input)
 }
+
+/// Operator resolution of a `needs_reconciliation` run (§4.9 rows:
+/// `needs_reconciliation` + resolve `succeeded` -> `succeeded` with
+/// `run_state_changed` + `reservation_committed`; resolve `failed`
+/// -> `failed` with `run_state_changed` + `reservation_released`
+/// (`execution_failed`)). The caller (daemon endpoint) checks the
+/// run is in `needs_reconciliation` first; replay enforces it again.
+pub fn append_resolve(
+    store: &mut EventStore,
+    run_id: &str,
+    outcome: &str,
+    note: &str,
+) -> Result<Vec<StoredEvent>, StoreError> {
+    let to_state = match outcome {
+        "succeeded" => "succeeded",
+        "failed" => "failed",
+        other => {
+            return Err(message(format!(
+                "resolve outcome must be succeeded|failed, got {other:?}"
+            )))
+        }
+    };
+    let _ = note; // carried in the HTTP layer's audit trail; §4.8 has no note field on run_state_changed
+    let mut changed_data = Map::new();
+    changed_data.insert(
+        "from_state".to_owned(),
+        Value::String("needs_reconciliation".to_owned()),
+    );
+    changed_data.insert("to_state".to_owned(), Value::String(to_state.to_owned()));
+    let mut batch = vec![NewEvent::new(
+        "run_state_changed",
+        Some(run_id.to_owned()),
+        changed_data,
+    )];
+    let held_caps: Vec<String> = store
+        .state
+        .reservations
+        .iter()
+        .filter(|((r, _), rec)| r == run_id && rec.state == ReservationState::Held)
+        .map(|((_, cap), _)| cap.clone())
+        .collect();
+    for cap_id in held_caps {
+        let mut data = Map::new();
+        data.insert("cap_id".to_owned(), Value::String(cap_id));
+        if to_state == "succeeded" {
+            batch.push(NewEvent::new(
+                "reservation_committed",
+                Some(run_id.to_owned()),
+                data,
+            ));
+        } else {
+            data.insert(
+                "reason".to_owned(),
+                Value::String("execution_failed".to_owned()),
+            );
+            batch.push(NewEvent::new(
+                "reservation_released",
+                Some(run_id.to_owned()),
+                data,
+            ));
+        }
+    }
+    store.append(batch)
+}

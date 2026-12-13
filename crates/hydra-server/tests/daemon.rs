@@ -127,6 +127,27 @@ fn build_state(dir: &Path) -> Arc<DaemonState> {
         signing: signing.clone(),
     })
     .expect("open store");
+    // Executor from the fixture config (mock ledger connector), the
+    // same construction `bootstrap` performs for the real daemon.
+    let mut connectors: std::collections::HashMap<
+        String,
+        std::sync::Arc<dyn hydra_runtime::Connector>,
+    > = std::collections::HashMap::new();
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for action_type in config.action_types() {
+        let action = config
+            .registered_action(action_type)
+            .expect("fixture action");
+        let cfg = config
+            .connector(&action.connector)
+            .expect("fixture connector");
+        let connector = hydra_runtime::build_connector(cfg, &dir.join("ledger"))
+            .expect("fixture connector must build");
+        connectors.insert(action_type.clone(), std::sync::Arc::from(connector));
+        names.insert(action_type.clone(), action.connector.clone());
+    }
+    let executor =
+        hydra_runtime::Executor::new(connectors, names, hydra_runtime::ExecuteConfig::default());
     Arc::new(DaemonState {
         config,
         agt,
@@ -137,6 +158,7 @@ fn build_state(dir: &Path) -> Arc<DaemonState> {
         tokens: AuthTokens::new(AGENT.to_owned(), ADMIN.to_owned()),
         chaos_enabled: false,
         store: TokioMutex::new(store),
+        executor: TokioMutex::new(executor),
     })
 }
 
@@ -540,11 +562,15 @@ async fn t12_agent_forbidden_on_approval_and_approved_param_is_noop() {
         "grant: {}",
         granted.body
     );
-    assert_eq!(get_run_state(daemon.addr, &run_id).await, "approved");
+    // Phase 5 (§4.9): a granted approval resumes execution in the
+    // same request, so by the time we read the run it has already
+    // executed and succeeded (the mock connector is synchronous).
+    // The Phase-4 "approved" resting state is now transient.
+    assert_eq!(get_run_state(daemon.addr, &run_id).await, "succeeded");
     assert_eq!(
         reservation_state(&daemon.state, &run_id).await,
-        Some(ReservationState::Held),
-        "grant keeps the reservation held"
+        Some(ReservationState::Committed),
+        "successful execution commits the reservation (§4.9)"
     );
     daemon.stop();
 }

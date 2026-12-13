@@ -1,66 +1,57 @@
 //! `hydra-runtime` — intent -> execute -> result protocol, in-process
-//! connectors (`mock`, `http_webhook`), `spawn_guard` supervision, and the
-//! static YAML workflow / LLM runner.
+//! connectors (`mock`, `http_webhook`), crash recovery, and (later
+//! phases) `spawn_guard` supervision and workflows.
 //!
-//! Phase 5 implements the Connector trait and the safe execution protocol
-//! (PRD §4.9–§4.10, §5). No external `hydra-head-*` processes exist in v1.
+//! Phase 5 implements the Connector trait and the safe execution
+//! protocol (PRD §4.9–§4.12, §5.1–§5.4). No external `hydra-head-*`
+//! processes exist in v1 (§1.2).
 
 pub mod connector;
 pub mod executor;
 pub mod http_webhook;
 pub mod mock;
 
-pub use connector::{Connector, Outcome};
-pub use executor::{ExecuteConfig, Executor, ExecutionError};
+pub use connector::{build_connector, Connector, ConnectorError, Outcome};
+pub use executor::{idempotency_key, ExecuteConfig, ExecutionError, Executor};
 pub use http_webhook::HttpWebhookConnector;
 pub use mock::MockConnector;
 
 // Re-export for convenience of downstream crates
 pub use hydra_core::ActionRequest;
-pub use hydra_store::{DecisionAppend, EventStore, StoreError, ReadonlyStore};
+pub use hydra_store::{DecisionAppend, EventStore, StoreError};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use hydra_core::{ActionRequest, RequestId};
-
-    fn test_action(request_id: &str, action_type: &str) -> ActionRequest {
-        ActionRequest::new(
-            RequestId::parse(request_id).expect("valid request id"),
-            action_type.to_owned(),
-            serde_json::json!({}),
-        )
-        .expect("fixture action must validate")
-    }
-
-    #[tokio::test]
-    async fn mock_connector_idempotent() {
-        let connector = MockConnector::new();
-        let action = test_action("test-1", "test_action");
-        let key = "idem-1";
-
-        let outcome1 = connector.execute(&action, key).await;
-        let outcome2 = connector.execute(&action, key).await;
-
-        // Second call with same idempotency key must return identical result
-        match (outcome1, outcome2) {
-            (Outcome::Success(v1), Outcome::Success(v2)) => {
-                assert_eq!(v1, v2);
+/// Deterministic crash point (§5.4), active only with the
+/// `failpoints` cargo feature.
+///
+/// When `$HYDRA_FAILPOINT` equals the given name, the current process
+/// is terminated with `SIGKILL` (via `kill(2)` on its own pid) — a
+/// real process termination, so OS buffers, SQLite WAL, and the mock
+/// ledger all observe exactly what a power-loss crash leaves behind.
+/// The T14–T17 tests spawn real `hydra serve` children with this
+/// set and kill them mid-protocol.
+#[macro_export]
+macro_rules! failpoint {
+    ($name:expr) => {{
+        #[cfg(feature = "failpoints")]
+        {
+            if std::env::var("HYDRA_FAILPOINT").ok().as_deref() == Some($name) {
+                // SAFETY: `kill` with our own pid and SIGKILL; the
+                // process dies on delivery. abort() is the belt-and-
+                // braces fallback if the syscall itself fails.
+                unsafe {
+                    let _ = $crate::libc_kill(std::process::id());
+                    std::process::abort();
+                }
             }
-            _ => panic!("expected Success outcomes"),
         }
+    }};
+}
+
+#[cfg(feature = "failpoints")]
+unsafe fn libc_kill(pid: u32) -> i32 {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
     }
-
-    #[tokio::test]
-    async fn mock_connector_different_keys_different_results() {
-        let connector = MockConnector::new();
-        let action = test_action("test-2", "test_action");
-
-        let o1 = connector.execute(&action, "key-a").await;
-        let o2 = connector.execute(&action, "key-b").await;
-
-        assert!(matches!(o1, Outcome::Success(_)));
-        assert!(matches!(o2, Outcome::Success(_)));
-        // Different keys => potentially different results; we don't assert equality
-    }
+    // SAFETY: raw libc call; pid is this process, sig 9 = SIGKILL.
+    unsafe { kill(i32::try_from(pid).unwrap_or(0), 9) }
 }

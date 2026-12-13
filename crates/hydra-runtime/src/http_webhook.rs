@@ -1,127 +1,69 @@
-//! HTTP webhook connector (`http_webhook`).
+//! HTTP webhook connector (`http_webhook`, §4.2/§4.10).
 //!
-//! Issues an HTTP POST to a configured webhook URL with an `Idempotency-Key`
-//! header and bearer authentication (`Authorization: Bearer <secret_env>`)
-//! where `<secret_env>` is the name of an environment variable whose value
-//! is loaded at startup. Redirects are disabled.
+//! Issues an HTTP POST to the configured `https` URL with an
+//! `Idempotency-Key` header and bearer authentication. Redirects are
+//! disabled (§4.2); the request timeout is `timeout_secs` (the
+//! executor additionally bounds every call with its own deadline and
+//! maps a timeout to `Unknown`, §4.9).
 //!
-//! Configuration (§4.2):
-//! - `kind`: `http_webhook`
-//! - `idempotent`: bool — whether retries with the same idempotency key
-//!   are safe
-//! - `url`: https URL (required)
-//! - `secret_env`: env var name for the bearer secret (required)
-//! - `timeout_secs`: u64 (optional, default 10)
+//! The bearer secret is loaded from the config's `secret_env` at
+//! construction time — [`build_connector`](crate::connector::build_connector)
+//! fails startup if it is unset (§4.2 "loaded at startup, never from
+//! YAML"). It is never re-read per execution.
+//!
+//! Outcome mapping: 2xx → `Success`; any other HTTP status → `Failed`
+//! (the server answered, so the side effect is confirmed not done);
+//! transport error/timeout → `Unknown` (the request may have landed).
 
-use crate::connector::{Connector, Outcome};
-use hydra_core::ActionRequest;
-use serde_json::Value;
-use std::sync::Arc;
 use std::time::Duration;
 
-/// Configuration required to build an [`HttpWebhookConnector`].
-#[derive(Debug, Clone)]
-pub struct HttpWebhookConfig {
-    /// The webhook target URL (must be `https://...`).
-    pub url: String,
-    /// Whether retries with the same idempotency key are safe.
-    pub idempotent: bool,
-    /// Name of the env var holding the bearer secret (never stored in YAML).
-    pub secret_env: String,
-    /// Request timeout in seconds (default 10).
-    pub timeout_secs: u64,
-}
+use async_trait::async_trait;
+use hydra_core::ActionRequest;
+use serde_json::Value;
 
-impl HttpWebhookConfig {
-    /// Parse configuration from connector block fields (§4.2).
-    pub fn from_fields(fields: serde_yaml::Value) -> Result<Self, crate::connector::ConnectorError> {
-        let map = fields.as_mapping().ok_or_else(|| {
-            crate::connector::ConnectorError::InvalidField(
-                "http_webhook connector fields must be a mapping".to_owned(),
-            )
-        })?;
+use crate::connector::{Connector, Outcome};
 
-        let url = map
-            .get("url")
-            .ok_or_else(|| {
-                crate::connector::ConnectorError::MissingField("url".to_owned())
-            })?
-            .as_str()
-            .ok_or_else(|| {
-                crate::connector::ConnectorError::InvalidField(
-                    "url must be a string".to_owned(),
-                )
-            })?
-            .to_owned();
-
-        if !url.starts_with("https://") {
-            return Err(crate::connector::ConnectorError::InvalidField(format!(
-                "http_webhook url must be https, got: {url}"
-            )));
-        }
-
-        let idempotent = map
-            .get("idempotent")
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| {
-                crate::connector::ConnectorError::MissingField("idempotent".to_owned())
-            })?;
-
-        let secret_env = map
-            .get("secret_env")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                crate::connector::ConnectorError::MissingField("secret_env".to_owned())
-            })?
-            .to_owned();
-
-        let timeout_secs = map
-            .get("timeout_secs")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(10);
-
-        Ok(Self {
-            url,
-            idempotent,
-            secret_env,
-            timeout_secs,
-        })
-    }
-}
-/// An HTTP POST connector with idempotency-key support.
-///
-/// On `execute`, sends `POST <url>` with:
-/// - `Authorization: Bearer <secret_from_env>`
-/// - `Idempotency-Key: <key>`
-/// - `Content-Type: application/json`
-/// - Body: the canonical JSON representation of the action request
+/// An HTTP POST connector with `Idempotency-Key` support (§4.10).
 pub struct HttpWebhookConnector {
-    config: HttpWebhookConfig,
+    url: String,
+    idempotent: bool,
+    /// Bearer secret, loaded once at construction (§4.2). Never logged.
+    secret: String,
+    timeout_secs: u64,
     client: reqwest::Client,
 }
 
 impl HttpWebhookConnector {
-    /// Build a connector from its configuration fields.
-    pub fn try_from_fields(fields: serde_yaml::Value) -> Result<Self, crate::connector::ConnectorError> {
-        let config = HttpWebhookConfig::from_fields(fields)?;
-        let client = reqwest::ClientBuilder::new()
-            .timeout(std::time::Duration::from_secs(config.timeout_secs))
+    /// Build from validated config fields; `secret` is the already-loaded
+    /// bearer token (see [`build_connector`](crate::connector::build_connector)).
+    #[must_use]
+    pub fn new(url: String, idempotent: bool, secret: String, timeout_secs: u64) -> Self {
+        let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(timeout_secs.max(1)))
             .build()
-            .map_err(|e| {
-                crate::connector::ConnectorError::InvalidField(format!(
-                    "failed to build http client: {e}"
-                ))
-            })?;
-        Ok(Self { config, client })
+            .unwrap_or_default();
+        Self {
+            url,
+            idempotent,
+            secret,
+            timeout_secs,
+            client,
+        }
     }
 
-    /// Load the bearer secret from the configured env var.
-    fn load_secret(&self) -> Option<String> {
-        std::env::var(&self.config.secret_env).ok()
+    /// Configured webhook URL.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
     }
 
-    /// Build the canonical JSON body for an action request.
+    /// Configured per-request timeout (`timeout_secs`, default 10).
+    #[must_use]
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout_secs
+    }
+
     fn canonical_body(action: &ActionRequest) -> Value {
         serde_json::json!({
             "type": action.action_type(),
@@ -131,90 +73,93 @@ impl HttpWebhookConnector {
     }
 }
 
+#[async_trait]
 impl Connector for HttpWebhookConnector {
     fn idempotent(&self) -> bool {
-        self.config.idempotent
+        self.idempotent
     }
 
     async fn execute(&self, action: &ActionRequest, key: &str) -> Outcome {
-        let secret = match self.load_secret() {
-            Some(s) => s,
-            None => return Outcome::Unknown("secret_env not set".to_owned()),
-        };
-
         let body = Self::canonical_body(action);
         let body_bytes = match serde_json::to_vec(&body) {
             Ok(b) => b,
             Err(e) => return Outcome::Failed(format!("serialize body: {e}")),
         };
-
         let result = self
             .client
-            .post(&self.config.url)
-            .header("Authorization", format!("Bearer {secret}"))
+            .post(&self.url)
+            .header("Authorization", format!("Bearer {}", self.secret))
             .header("Idempotency-Key", key)
             .header("Content-Type", "application/json")
             .body(body_bytes)
             .send()
             .await;
-
         match result {
             Ok(resp) if resp.status().is_success() => {
                 let status_value = serde_json::json!({
                     "status_code": resp.status().as_u16(),
-                    "url": self.config.url,
+                    "url": self.url,
                     "idempotency_key": key,
                 });
+                crate::failpoint!("after_side_effect");
                 Outcome::Success(status_value)
             }
-            Ok(resp) => Outcome::Failed(format!(
-                "webhook returned HTTP {}",
-                resp.status().as_u16()
-            )),
+            Ok(resp) => {
+                Outcome::Failed(format!("webhook returned HTTP {}", resp.status().as_u16()))
+            }
             Err(e) => Outcome::Unknown(format!("http request failed: {e}")),
         }
     }
 }
 
-// === Tests ===
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hydra_core::RequestId;
 
     #[test]
-    fn config_from_fields_valid() {
-        let fields = serde_yaml::from_str(
-            "url: https://example.com/webhook\nidempotent: true\nsecret_env: HYDRA_WEBHOOK_SECRET\ntimeout_secs: 15",
-        )
-        .unwrap();
-        let config = HttpWebhookConfig::from_fields(fields).unwrap();
-        assert_eq!(config.url, "https://example.com/webhook");
-        assert!(config.idempotent);
-        assert_eq!(config.secret_env, "HYDRA_WEBHOOK_SECRET");
-        assert_eq!(config.timeout_secs, 15);
+    fn construction_carries_config() {
+        let c = HttpWebhookConnector::new(
+            "https://example.com/hook".to_owned(),
+            true,
+            "s3cr3t".to_owned(),
+            15,
+        );
+        assert_eq!(c.url(), "https://example.com/hook");
+        assert_eq!(c.timeout_secs(), 15);
+        assert!(c.idempotent());
     }
 
     #[test]
-    fn config_from_fields_rejects_http_url() {
-        let fields = serde_yaml::from_str(
-            "url: http://example.com/webhook\nidempotent: true\nsecret_env: HYDRA_WEBHOOK_SECRET",
+    fn canonical_body_shape() {
+        let action = ActionRequest::new(
+            RequestId::parse("w-1").unwrap(),
+            "payment.create".to_owned(),
+            serde_json::json!({"amount_minor": 5}),
         )
         .unwrap();
-        let err = HttpWebhookConfig::from_fields(fields).unwrap_err();
-        assert!(matches!(
-            err,
-            crate::connector::ConnectorError::InvalidField(_)
-        ));
+        let body = HttpWebhookConnector::canonical_body(&action);
+        assert_eq!(body["type"], "payment.create");
+        assert_eq!(body["request_id"], "w-1");
+        assert_eq!(body["params"]["amount_minor"], 5);
     }
 
-    #[test]
-    fn config_from_fields_defaults_timeout() {
-        let fields = serde_yaml::from_str(
-            "url: https://example.com/webhook\nidempotent: false\nsecret_env: HYDRA_WEBHOOK_SECRET",
+    #[tokio::test]
+    async fn unreachable_host_is_unknown() {
+        // Port 1 on loopback refuses immediately: a transport failure
+        // where the request may or may not have landed -> Unknown.
+        let c = HttpWebhookConnector::new(
+            "https://127.0.0.1:1/hook".to_owned(),
+            true,
+            "s3cr3t".to_owned(),
+            2,
+        );
+        let action = ActionRequest::new(
+            RequestId::parse("w-2").unwrap(),
+            "payment.create".to_owned(),
+            serde_json::json!({}),
         )
         .unwrap();
-        let config = HttpWebhookConfig::from_fields(fields).unwrap();
-        assert_eq!(config.timeout_secs, 10);
+        assert!(matches!(c.execute(&action, "k").await, Outcome::Unknown(_)));
     }
 }
