@@ -2,5 +2,1081 @@
 //! resolution, workflows, events, chaos), bearer-token auth, and the
 //! embedded read-only dashboard.
 //!
-//! Phase 1.1: workspace skeleton only. Implementation lands in Phase 4
-//! (API/auth) and Phase 8 (dashboard). See `HYDRA_PRD.md` sections 4.11, 5.
+//! Phase 4: daemon, caps & approvals (PRD §4.1-4.4, §4.9-4.12).
+//! - `POST /v1/actions` — evaluate action, persist decision, execute if allow
+//! - `GET /v1/runs/{run_id}` — query current run state
+//! - `POST /v1/runs/{run_id}/approval` — approve or reject (admin only)
+//! - `GET /v1/events?after=` — redacted audit event stream (admin only)
+//! - `POST /v1/chaos/kill` — inject panic/crash (--chaos, admin only)
+
+use axum::{
+    body::Body,
+    extract::{Path as AxumPath, Query, Request as AxumRequest, State},
+    http::{
+        header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE},
+        HeaderMap, StatusCode,
+    },
+    response::{IntoResponse, Json, Response},
+    routing::{get, post},
+    Router,
+};
+use futures_util::StreamExt as _;
+use hydra_core::{parse_action_request, ParseError, SigningKey, MAX_PAYLOAD_BYTES};
+use hydra_policy::{rule_set_hash, AgtAdapter, HydraConfig, Ruleset};
+use hydra_store::{
+    run_state_str, time_util, CapReservationSpec, DecisionAppend, EventStore, StoreOptions,
+};
+use rand::RngCore as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::sync::Mutex;
+use tower_http::trace::TraceLayer;
+use tracing::{info, warn};
+
+/// Bearer tokens loaded from `<data_dir>/tokens.json` (mode 0600, §4.11).
+#[derive(Clone, Debug, Default)]
+pub struct AuthTokens {
+    agent: String,
+    admin: String,
+}
+
+impl AuthTokens {
+    #[must_use]
+    pub fn new(agent: String, admin: String) -> Self {
+        Self { agent, admin }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Agent,
+    Admin,
+}
+
+fn parse_bearer(headers: &HeaderMap) -> Option<String> {
+    let v = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())?;
+    let rest = v.strip_prefix("Bearer ")?;
+    Some(rest.to_owned())
+}
+
+fn role_for(tokens: &AuthTokens, token: &str) -> Option<Role> {
+    if token.is_empty() {
+        return None;
+    }
+    if token == tokens.admin && !tokens.admin.is_empty() {
+        Some(Role::Admin)
+    } else if token == tokens.agent && !tokens.agent.is_empty() {
+        Some(Role::Agent)
+    } else {
+        None
+    }
+}
+
+/// Server-generated id (PRD §4.1/§4.5): UUIDv7 — 48-bit big-endian
+/// Unix-millisecond timestamp, version `7`, variant `10`, remaining
+/// bits from the OS RNG — formatted lowercase hyphenated. `run_id` /
+/// `trace_id` are never accepted from the caller.
+pub fn new_id() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut buf = [0u8; 16];
+    buf[0..6].copy_from_slice(&u64::to_be_bytes(u64::try_from(ms).unwrap_or(0))[2..8]);
+    rand::thread_rng().fill_bytes(&mut buf[6..16]);
+    buf[6] = (buf[6] & 0x0f) | 0x70;
+    buf[8] = (buf[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10],
+        buf[11], buf[12], buf[13], buf[14], buf[15]
+    )
+}
+
+/// Whether `text` is a lowercase hyphenated UUIDv7 as produced by
+/// [`new_id`] (version nibble `7`, variant `10`). Used by the CLI and
+/// tests to validate server-generated ids.
+#[must_use]
+pub fn is_uuidv7(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b[14] == b'7'
+        && (b[19] == b'8' || b[19] == b'9' || b[19] == b'a' || b[19] == b'b')
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 8 || i == 13 || i == 18 || i == 23 || c.is_ascii_hexdigit())
+}
+
+fn require_role(
+    headers: &HeaderMap,
+    tokens: &AuthTokens,
+    required: Role,
+) -> Result<Role, (StatusCode, Json<Value>)> {
+    let token = match parse_bearer(headers) {
+        Some(t) => t,
+        None => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "missing bearer token"})),
+            ))
+        }
+    };
+    let role = role_for(tokens, &token).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid bearer token"})),
+        )
+    })?;
+    if required == Role::Admin && role != Role::Admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "admin token required"})),
+        ));
+    }
+    Ok(role)
+}
+
+/// Load tokens from `<data_dir>/tokens.json`.
+#[derive(Debug, Deserialize)]
+struct TokensFile {
+    agent: String,
+    admin: String,
+}
+
+pub fn load_tokens(data_dir: &std::path::Path) -> Result<AuthTokens, ServerError> {
+    let path = data_dir.join("tokens.json");
+    let raw = std::fs::read_to_string(&path)?;
+    let tokens: TokensFile = serde_json::from_str(&raw)?;
+    Ok(AuthTokens::new(tokens.agent, tokens.admin))
+}
+
+// ---------------------------------------------------------------------------
+// Request / response shapes (§4.5 wire values).
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ActionsRequest {
+    pub request_id: String,
+    #[serde(rename = "type")]
+    pub action_type: Option<String>,
+    #[serde(default)]
+    pub params: Option<Value>,
+}
+
+#[derive(Serialize)]
+pub struct DecisionResponse {
+    pub decision: String,
+    pub rule_id: String,
+    pub matched_rules: Vec<String>,
+    pub reason: String,
+    pub llm_reason: String,
+    pub action_hash: Option<String>,
+    pub rule_set_hash: String,
+    pub latency_us: u64,
+    pub trace_id: Option<String>,
+    pub run_id: Option<String>,
+    pub dry_run: bool,
+}
+
+/// `POST /v1/runs/{run_id}/approval` body (§4.11/§4.12). `action_hash`
+/// is required on approve (the fence); reject carries no hash (the CLI
+/// has no `--hash` for reject) and any supplied value is ignored.
+#[derive(Deserialize)]
+pub struct ApprovalRequest {
+    pub approve: bool,
+    #[serde(default)]
+    pub action_hash: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ApprovalResponse {
+    pub status: String,
+    pub run_id: String,
+    pub action_hash: String,
+}
+
+#[derive(Serialize)]
+pub struct RunResponse {
+    pub run_id: String,
+    pub state: String,
+    pub attempt: i64,
+}
+
+#[derive(Deserialize)]
+pub struct EventsQuery {
+    pub after: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    100
+}
+
+pub struct DaemonState {
+    pub config: HydraConfig,
+    pub agt: AgtAdapter,
+    pub rules: Ruleset,
+    pub signing: SigningKey,
+    pub data_dir: PathBuf,
+    pub head_path: PathBuf,
+    pub tokens: AuthTokens,
+    pub chaos_enabled: bool,
+    pub store: Mutex<EventStore>,
+}
+
+#[derive(Error, Debug)]
+pub enum ServerError {
+    #[error("store error: {0}")]
+    Store(#[from] hydra_store::StoreError),
+    #[error("config error: {0}")]
+    Config(#[from] hydra_policy::ConfigError),
+    #[error("rules error: {0}")]
+    Rules(#[from] hydra_policy::RulesError),
+    #[error("agt error: {0}")]
+    Agt(#[from] hydra_policy::AgtError),
+    #[error("parse error: {0}")]
+    Parse(#[from] hydra_core::ParseError),
+    #[error("canonicalize error: {0}")]
+    Canonicalize(#[from] hydra_core::CanonicalizeError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("message: {0}")]
+    Message(String),
+}
+
+impl ServerError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            ServerError::Parse(_) | ServerError::Canonicalize(_) | ServerError::Json(_) => {
+                StatusCode::BAD_REQUEST
+            }
+            ServerError::Store(hydra_store::StoreError::Replay(_)) => StatusCode::CONFLICT,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+pub fn router(state: Arc<DaemonState>) -> Router {
+    Router::new()
+        .route("/v1/actions", post(post_actions))
+        .route("/v1/runs/{run_id}", get(get_run))
+        .route("/v1/runs/{run_id}/approval", post(post_approval))
+        .route("/v1/events", get(get_events))
+        .route("/v1/chaos/kill", post(post_chaos_kill))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+pub async fn serve(addr: SocketAddr, state: Arc<DaemonState>) -> Result<(), ServerError> {
+    serve_with_tick(addr, state, std::time::Duration::from_secs(60), false).await
+}
+
+// ---------------------------------------------------------------------------
+// Handlers (§4.11)
+// ---------------------------------------------------------------------------
+
+/// `POST /v1/actions` (agent): evaluate, persist, (no execution in Phase 4).
+///
+/// Mirrors the CLI stateful path (`cmd_check_stateful`): strict parse
+/// -> registry check -> rules/AGT eval -> live cap verdict -> atomic
+/// append. `request_id` idempotency: identical retry replays the
+/// recorded decision; changed payload -> 409 (T11).
+async fn post_actions(
+    State(state): State<Arc<DaemonState>>,
+    req: AxumRequest,
+) -> ApiResult<Json<DecisionResponse>> {
+    let headers = req.headers().clone();
+    require_role(&headers, &state.tokens, Role::Agent)?;
+    let started = std::time::Instant::now();
+    let latency_us = move || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+    // Raw body so duplicate keys / unknown fields reach the strict
+    // parser (§4.1) instead of being silently collapsed by serde;
+    // oversized bodies map to 413 before parsing (§4.11).
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_PAYLOAD_BYTES)
+        .await
+        .map_err(|_| err_413())?;
+    if bytes.len() > MAX_PAYLOAD_BYTES {
+        return Err(err_413());
+    }
+    let raw = String::from_utf8_lossy(&bytes).into_owned();
+
+    let registry = state.config.registry();
+    let hash = rule_set_hash(&state.config, &state.agt, &state.rules)
+        .map_err(|e| server_err_to_response(ServerError::Rules(e)))?;
+    let trace_id = new_id();
+    let parsed = parse_action_request(&raw, Some(&registry));
+    let action = match parsed {
+        Ok(a) => {
+            if !registry.contains(a.action_type()) {
+                return ok_response(
+                    hydra_core::Decision::Deny,
+                    "unknown_action",
+                    &[],
+                    "Unknown action type",
+                    "Blocked by policy",
+                    None,
+                    &hash,
+                    latency_us(),
+                    None,
+                    Some(&trace_id),
+                    false,
+                );
+            }
+            a
+        }
+        Err(ParseError::PayloadTooLarge { .. }) => {
+            return Err(err_413());
+        }
+        Err(parse_error) => {
+            return ok_response(
+                hydra_core::Decision::Deny,
+                "invalid_action",
+                &[],
+                &format!("Invalid action: {parse_error}"),
+                "Blocked by policy",
+                None,
+                &hash,
+                latency_us(),
+                None,
+                Some(&trace_id),
+                false,
+            );
+        }
+    };
+
+    let eval = state.rules.evaluate(&state.config, &state.agt, &action);
+    let action_bytes = action
+        .canonical_payload_bytes()
+        .map_err(|e| server_err_to_response(ServerError::Canonicalize(e)))?;
+    let action_hash = action
+        .action_hash()
+        .map_err(|e| server_err_to_response(ServerError::Canonicalize(e)))?;
+    let request_id = action.request_id().as_str().to_owned();
+
+    // Serialize the decision+append under the single-writer lock so
+    // the idempotency check, cap verdict, and append are atomic (T10/T11).
+    let mut store = state.store.lock().await;
+
+    // Idempotency (§4.1/T11): replay recorded decision or 409 on churn.
+    if let Some(existing_run) = store.state().by_request_id.get(&request_id).cloned() {
+        let events = store
+            .read_all()
+            .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+        let body = find_decision(&events, &existing_run).ok_or_else(|| {
+            err_500("request_id recorded but no decision_recorded event (internal inconsistency)")
+        })?;
+        if body.action_hash.as_deref() != Some(action_hash.as_str()) {
+            return Err(err_409(
+                &format!("request_id {request_id:?} was already recorded with a different payload"),
+                "request_id_conflict",
+            ));
+        }
+        let decision = decision_from_stored(body.decision.as_deref().unwrap_or("deny"));
+        let matched: Vec<String> = body
+            .data
+            .get("matched_rules")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        return ok_response(
+            decision,
+            body.rule_id.as_deref().unwrap_or_default(),
+            &matched,
+            body.reason.as_deref().unwrap_or_default(),
+            body.data
+                .get("llm_reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            Some(action_hash.clone()),
+            &hash,
+            latency_us(),
+            Some(existing_run),
+            Some(&trace_id),
+            false,
+        );
+    }
+
+    // Live cap verdict (§4.7): rolling 24h window, currency-scoped.
+    let now_text = time_util::format_rfc3339(time_util::now());
+    let mut final_decision = eval.decision;
+    let mut final_rule_id = eval.rule_id.clone();
+    let mut final_reason = eval.reason.clone();
+    let mut final_llm_reason = eval.llm_reason.clone();
+    let mut caps: Vec<CapReservationSpec> = Vec::new();
+    if final_decision != hydra_core::Decision::Deny {
+        for (cap, amount) in state
+            .rules
+            .applicable_caps(&action)
+            .map_err(|e| server_err_to_response(ServerError::Rules(e)))?
+        {
+            let currency = cap.currency.clone().unwrap_or_default();
+            let active = store
+                .rolling_sum(&cap.id, &currency, cap.window_secs, &now_text)
+                .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+            let projected = i64::try_from(amount.get())
+                .unwrap_or(i64::MAX)
+                .saturating_add(active);
+            let limit = i64::try_from(cap.limit.get()).unwrap_or(i64::MAX);
+            if projected > limit {
+                final_decision = hydra_core::Decision::Deny;
+                final_rule_id = format!("cap:{}", cap.id);
+                final_reason = hydra_policy::rules::render_message(&cap.message, &action)
+                    .map_err(|e| server_err_to_response(ServerError::Rules(e)))?;
+                final_llm_reason = "Blocked by policy".to_owned();
+                caps.clear();
+                break;
+            }
+            caps.push(CapReservationSpec {
+                cap_id: cap.id.clone(),
+                amount: amount.get(),
+                currency,
+                window: format!("{}s", cap.window_secs),
+                limit: cap.limit.get(),
+            });
+        }
+    }
+
+    let expires_at = if final_decision == hydra_core::Decision::NeedsApproval {
+        Some(time_util::format_rfc3339(time_util::add_secs(
+            time_util::now(),
+            86_400,
+        )))
+    } else {
+        None
+    };
+
+    let run_id = new_id();
+    let input = DecisionAppend {
+        run_id: run_id.clone(),
+        request_id: request_id.clone(),
+        action_type: action.action_type().to_owned(),
+        payload_bytes: action_bytes,
+        decision: final_decision.as_str().to_owned(),
+        rule_id: final_rule_id.clone(),
+        matched_rules: eval.matched_rules.clone(),
+        reason: final_reason.clone(),
+        llm_reason: final_llm_reason.clone(),
+        rule_set_hash: hash.clone(),
+        latency_us: latency_us(),
+        action_hash: action_hash.clone(),
+        caps,
+        expires_at,
+        requested_by: "agent-token".to_owned(),
+    };
+
+    match store.append_decision(input.clone()) {
+        Ok(_) => {}
+        Err(e) => {
+            if final_decision != hydra_core::Decision::Deny && e.to_string().contains("exceed") {
+                let deny_input = DecisionAppend {
+                    decision: "deny".to_owned(),
+                    rule_id: "cap:racing".to_owned(),
+                    reason: "Daily payment limit reached".to_owned(),
+                    llm_reason: "Blocked by policy".to_owned(),
+                    caps: Vec::new(),
+                    expires_at: None,
+                    ..input
+                };
+                store
+                    .append_decision(deny_input)
+                    .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+                final_decision = hydra_core::Decision::Deny;
+                final_rule_id = "cap:racing".to_owned();
+                final_reason = "Daily payment limit reached".to_owned();
+                final_llm_reason = "Blocked by policy".to_owned();
+            } else {
+                return Err(server_err_to_response(ServerError::Store(e)));
+            }
+        }
+    }
+
+    ok_response(
+        final_decision,
+        &final_rule_id,
+        &eval.matched_rules,
+        &final_reason,
+        &final_llm_reason,
+        Some(action_hash),
+        &hash,
+        latency_us(),
+        Some(run_id),
+        Some(&trace_id),
+        false,
+    )
+}
+
+/// Lazy approval-expiry sweep (§4.9): if `run_id` is `pending_approval`
+/// and `now > expires_at`, commit `approval_expired` + releases.
+/// Returns `true` iff an expiry was committed. Caller holds the lock.
+fn sweep_expired(store: &mut EventStore, run_id: &str) -> ApiResult<bool> {
+    let rec = match store.state().runs.get(run_id) {
+        Some(r) => r.clone(),
+        None => return Ok(false),
+    };
+    if rec.state != hydra_core::RunState::PendingApproval {
+        return Ok(false);
+    }
+    let events = store
+        .read_all()
+        .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+    let Some(expires_at) = find_expiry(&events, run_id) else {
+        return Ok(false);
+    };
+    let now = time_util::format_rfc3339(time_util::now());
+    if now <= expires_at {
+        return Ok(false);
+    }
+    hydra_store::append_approval(
+        store,
+        run_id,
+        hydra_store::ApprovalOutcome::Expired,
+        "daemon",
+        None,
+        "",
+    )
+    .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+    Ok(true)
+}
+
+/// Full sweep (daemon tick): expire every overdue `pending_approval` run.
+fn sweep_all(store: &mut EventStore) -> ApiResult<usize> {
+    let pending: Vec<String> = store
+        .state()
+        .runs
+        .iter()
+        .filter(|(_, r)| r.state == hydra_core::RunState::PendingApproval)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut swept = 0;
+    for id in pending {
+        if sweep_expired(store, &id)? {
+            swept += 1;
+        }
+    }
+    Ok(swept)
+}
+
+/// `GET /v1/runs/{run_id}` (agent or admin): current run state.
+async fn get_run(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(run_id): AxumPath<String>,
+) -> ApiResult<Json<RunResponse>> {
+    require_role(&headers, &state.tokens, Role::Agent)?;
+    let mut store = state.store.lock().await;
+    // Lazy expiry sweep on read (§4.9).
+    sweep_expired(&mut store, &run_id)?;
+    let rec = store
+        .state()
+        .runs
+        .get(&run_id)
+        .cloned()
+        .ok_or_else(|| err_404(&format!("run {run_id} not found")))?;
+    Ok(Json(RunResponse {
+        run_id: rec.run_id,
+        state: run_state_str(rec.state).to_owned(),
+        attempt: rec.attempt,
+    }))
+}
+
+/// `POST /v1/runs/{run_id}/approval` (admin): approve or reject.
+///
+/// §4.12/§4.9: approve requires `{approve: true, action_hash}` matching
+/// the stored decision's hash, else `409 {"error":"action_hash_mismatch"}`
+/// with no state change. Reject (`approve: false`) carries no hash
+/// (§4.12 has no `--hash` on reject) and releases the reservations.
+/// Both require `pending_approval`. Agent token -> 403 (T12).
+async fn post_approval(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(run_id): AxumPath<String>,
+    Json(payload): Json<ApprovalRequest>,
+) -> ApiResult<Json<ApprovalResponse>> {
+    require_role(&headers, &state.tokens, Role::Admin)?;
+    let mut store = state.store.lock().await;
+    // Lazy expiry sweep before acting (§4.9).
+    sweep_expired(&mut store, &run_id)?;
+    let rec = store
+        .state()
+        .runs
+        .get(&run_id)
+        .cloned()
+        .ok_or_else(|| err_404(&format!("run {run_id} not found")))?;
+    if rec.state != hydra_core::RunState::PendingApproval {
+        return Err(err_409(
+            "run not in pending_approval",
+            "illegal_state_transition",
+        ));
+    }
+    // Hash fence (§4.12): approve carries the expected hash and it must
+    // match the stored decision else 409 with no state change. Reject
+    // has no `--hash` (§4.12) and releases the cap reservation (T13).
+    let events = store
+        .read_all()
+        .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+    let body = find_decision(&events, &run_id)
+        .ok_or_else(|| err_500("run without decision_recorded (internal inconsistency)"))?;
+    let stored_hash = body.action_hash.clone().unwrap_or_default();
+    if payload.approve {
+        match payload.action_hash.as_deref() {
+            Some(hash) if hash == stored_hash.as_str() => {}
+            _ => {
+                return Err(err_409(
+                    "action_hash does not match the stored decision",
+                    "action_hash_mismatch",
+                ));
+            }
+        }
+    }
+
+    let outcome = if payload.approve {
+        hydra_store::ApprovalOutcome::Granted
+    } else {
+        hydra_store::ApprovalOutcome::Rejected
+    };
+    hydra_store::append_approval(
+        &mut store,
+        &run_id,
+        outcome,
+        "admin",
+        payload.note.as_deref(),
+        &stored_hash,
+    )
+    .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+
+    Ok(Json(ApprovalResponse {
+        status: if payload.approve {
+            "approved"
+        } else {
+            "rejected"
+        }
+        .to_owned(),
+        run_id,
+        action_hash: stored_hash,
+    }))
+}
+
+/// `GET /v1/events?after=` (admin): redacted event pages (§4.11).
+async fn get_events(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> ApiResult<Response> {
+    require_role(&headers, &state.tokens, Role::Admin)?;
+    let Some(after_text) = query.after.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(err_400("`after` is required", "invalid_cursor"));
+    };
+    let after_seq: i64 = after_text
+        .parse()
+        .map_err(|_| err_400("`after` must be a non-negative integer", "invalid_cursor"))?;
+    if after_seq < 0 {
+        return Err(err_400("`after` must be non-negative", "invalid_cursor"));
+    }
+    let accept = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let wants_sse = accept.contains("text/event-stream");
+    let limit = query.limit.min(1000);
+    let store = state.store.lock().await;
+    let all_events = store
+        .read_all()
+        .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+    let filtered: Vec<_> = all_events
+        .into_iter()
+        .filter(|e| e.seq > after_seq)
+        .collect();
+    let page_events: Vec<_> = filtered.iter().take(limit).collect();
+    let next_after = page_events.last().map_or(after_seq, |e| e.seq);
+    let page: Vec<Value> = page_events
+        .iter()
+        .map(|e| {
+            let mut obj = Map::new();
+            if let Ok(body) = hydra_store::parse_event_body(&e.body) {
+                obj.insert("seq".to_owned(), json!(e.seq));
+                obj.insert("kind".to_owned(), json!(body.kind));
+                obj.insert("run_id".to_owned(), json!(body.run_id));
+                obj.insert("action_hash".to_owned(), json!(body.action_hash));
+                obj.insert("ts".to_owned(), json!(body.ts));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    if wants_sse {
+        return Ok(sse_events_response(state.clone(), after_seq));
+    }
+    Ok(Json(json!({"events": page, "next_after": next_after})).into_response())
+}
+
+/// One redacted event frame (§4.11): `{seq, kind, run_id, action_hash,
+/// ts}`. Payloads/secrets never appear (event bodies carry hashes only).
+fn sse_frame(seq: i64, body_json: &str) -> String {
+    let mut obj = Map::new();
+    if let Ok(body) = hydra_store::parse_event_body(body_json) {
+        obj.insert("seq".to_owned(), json!(seq));
+        obj.insert("kind".to_owned(), json!(body.kind));
+        obj.insert("run_id".to_owned(), json!(body.run_id));
+        obj.insert("action_hash".to_owned(), json!(body.action_hash));
+        obj.insert("ts".to_owned(), json!(body.ts));
+    }
+    format!("data: {}\n\n", Value::Object(obj))
+}
+
+/// `GET /v1/events` follow mode (§4.11): replay from `after`, then
+/// follow live commits until disconnect. Polls the store lock every
+/// 250 ms (the daemon's single-writer store has no subscription
+/// channel; `hydra log -f` polls the same way). Frames are
+/// `data: <redacted event json>\n\n`.
+fn sse_events_response(state: Arc<DaemonState>, after_seq: i64) -> Response {
+    type PollResult = Result<String, std::convert::Infallible>;
+    let cursor = after_seq;
+    let stream = futures_util::stream::unfold(
+        (state, cursor),
+        |state: (Arc<DaemonState>, i64)| async move {
+            let (state, cursor) = state;
+            loop {
+                let next: Option<(i64, String)> = {
+                    let store = state.store.lock().await;
+                    match store.read_all() {
+                        Ok(events) => events
+                            .into_iter()
+                            .find(|ev| ev.seq > cursor)
+                            .map(|ev| (ev.seq, sse_frame(ev.seq, &ev.body))),
+                        _ => None,
+                    }
+                };
+                if let Some((seq, frame)) = next {
+                    return Some((Ok(frame), (state, seq)));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        },
+    );
+    let body = Body::from_stream(stream.map(|item: PollResult| item));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"))
+        .header(CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+        .body(body)
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "failed to build SSE response"})),
+            )
+                .into_response()
+        })
+}
+
+/// `POST /v1/chaos/kill` (admin, `--chaos` only): commit
+/// `chaos_injected` then fault (§4.12). Panic mode unwinds (daemon
+/// survives for Phase 6); crash mode exits the process.
+async fn post_chaos_kill(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> ApiResult<StatusCode> {
+    require_role(&headers, &state.tokens, Role::Admin)?;
+    if !state.chaos_enabled {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "chaos is disabled (start with --chaos)",
+        ));
+    }
+    let worker = payload
+        .get("worker")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mode = payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("panic")
+        .to_owned();
+    if worker.is_empty() {
+        return Err(err_400("`worker` is required", "invalid_body"));
+    }
+    if mode != "panic" && mode != "crash" {
+        return Err(err_400("`mode` must be panic or crash", "invalid_body"));
+    }
+    {
+        let mut store = state.store.lock().await;
+        let mut data = Map::new();
+        data.insert("mode".to_owned(), Value::String(mode.clone()));
+        data.insert("worker".to_owned(), Value::String(worker.clone()));
+        store
+            .append(vec![hydra_store::NewEvent::new(
+                "chaos_injected",
+                None,
+                data,
+            )])
+            .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+    }
+    match mode.as_str() {
+        "panic" => panic!("chaos kill injected panic for worker {worker}"),
+        _ => std::process::exit(1),
+    }
+}
+
+/// Loopback check for the §4.11 insecure-listen guard.
+pub fn is_loopback(addr: &SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+/// Load the Ed25519 signing key from `<data_dir>/signing_key.json`,
+/// cross-checking the recorded `public_key` (mirrors the CLI loader).
+pub fn load_signing_key(data_dir: &Path) -> Result<SigningKey, ServerError> {
+    #[derive(Deserialize)]
+    struct SigningKeyFile {
+        public_key: String,
+        secret_key_hex: String,
+    }
+    let path = data_dir.join("signing_key.json");
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        ServerError::Message(format!(
+            "failed to read signing key {}: {e} (run `hydra init` first)",
+            path.display()
+        ))
+    })?;
+    let file: SigningKeyFile = serde_json::from_str(&raw).map_err(|e| {
+        ServerError::Message(format!("signing key {} is malformed: {e}", path.display()))
+    })?;
+    let seed = decode_hex_32(&file.secret_key_hex).ok_or_else(|| {
+        ServerError::Message(format!(
+            "signing key {} has an invalid secret_key_hex (expected 64 hex chars)",
+            path.display()
+        ))
+    })?;
+    let signing = SigningKey::from_bytes(&seed)
+        .map_err(|e| ServerError::Message(format!("invalid signing key seed: {e}")))?;
+    let derived: String = signing
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if derived != file.public_key {
+        return Err(ServerError::Message(format!(
+            "signing key {} public_key does not match its seed; refusing to sign",
+            path.display()
+        )));
+    }
+    Ok(signing)
+}
+
+fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = text.as_bytes();
+    for (i, pair) in bytes.chunks(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+/// Build daemon state: load the full policy stack (T05 abort on any
+/// failure), tokens, signing key, and open the single-writer store.
+pub fn bootstrap(
+    config: HydraConfig,
+    chaos_enabled: bool,
+) -> Result<Arc<DaemonState>, ServerError> {
+    let agt = config.load_agt()?;
+    let rules = config.load_rules()?;
+    let data_dir = config.data_dir().to_path_buf();
+    let head_path = config.head_path().to_path_buf();
+    let signing = load_signing_key(&data_dir)?;
+    let tokens = load_tokens(&data_dir)?;
+    let store = EventStore::open(StoreOptions {
+        db_path: data_dir.join("state.db"),
+        head_path: head_path.clone(),
+        lock_dir: data_dir.clone(),
+        signing: signing.clone(),
+    })?;
+    Ok(Arc::new(DaemonState {
+        config,
+        agt,
+        rules,
+        signing,
+        data_dir,
+        head_path,
+        tokens,
+        chaos_enabled,
+        store: Mutex::new(store),
+    }))
+}
+
+/// Serve with a periodic expiry tick (§4.9 daemon sweep).
+///
+/// §4.11 insecure-listen guard: a non-loopback `addr` is refused
+/// outright unless `allow_insecure_listen` is set (the CLI's
+/// `--allow-insecure-listen`); a loud warning is printed either way.
+pub async fn serve_with_tick(
+    addr: SocketAddr,
+    state: Arc<DaemonState>,
+    sweep_interval: std::time::Duration,
+    allow_insecure_listen: bool,
+) -> Result<(), ServerError> {
+    if !is_loopback(&addr) {
+        warn!(
+            "WARNING: hydra is binding to non-loopback {addr} over plaintext HTTP; \\
+             bearer tokens will be exposed. Put hydra behind a TLS reverse proxy."
+        );
+        if !allow_insecure_listen {
+            return Err(ServerError::Message(format!(
+                "refusing to bind non-loopback {addr} over plaintext HTTP without \
+                 --allow-insecure-listen (§4.11)"
+            )));
+        }
+    }
+    let app = router(state.clone());
+    let tick_state = state.clone();
+    let tick = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(sweep_interval);
+        loop {
+            interval.tick().await;
+            let mut store = tick_state.store.lock().await;
+            if let Err(e) = sweep_all(&mut store) {
+                warn!("approval sweep failed: {e:?}");
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(ServerError::Io)?;
+    let actual = listener.local_addr().map_err(ServerError::Io)?;
+    info!(
+        "hydra daemon listening on {actual} (chaos={})",
+        state.chaos_enabled
+    );
+    let result = axum::serve(listener, app).await.map_err(ServerError::Io);
+    tick.abort();
+    result
+}
+
+type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
+
+fn err(status: StatusCode, error: &str, message: &str) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({"error": error, "message": message})))
+}
+
+fn err_400(message: &str, error: &str) -> (StatusCode, Json<Value>) {
+    err(StatusCode::BAD_REQUEST, error, message)
+}
+
+fn err_404(message: &str) -> (StatusCode, Json<Value>) {
+    err(StatusCode::NOT_FOUND, "not_found", message)
+}
+
+fn err_409(message: &str, error: &str) -> (StatusCode, Json<Value>) {
+    err(StatusCode::CONFLICT, error, message)
+}
+
+fn err_500(message: &str) -> (StatusCode, Json<Value>) {
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
+}
+
+fn err_413() -> (StatusCode, Json<Value>) {
+    err(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        "payload exceeds 64 KB",
+    )
+}
+
+fn server_err_to_response(e: ServerError) -> (StatusCode, Json<Value>) {
+    let status = e.status_code();
+    (status, Json(json!({"error": e.to_string()})))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ok_response(
+    decision: hydra_core::Decision,
+    rule_id: &str,
+    matched_rules: &[String],
+    reason: &str,
+    llm_reason: &str,
+    action_hash: Option<String>,
+    rule_set_hash: &str,
+    latency_us: u64,
+    run_id: Option<String>,
+    trace_id: Option<&str>,
+    dry_run: bool,
+) -> ApiResult<Json<DecisionResponse>> {
+    Ok(Json(DecisionResponse {
+        decision: decision.as_str().to_owned(),
+        rule_id: rule_id.to_owned(),
+        matched_rules: matched_rules.to_vec(),
+        reason: reason.to_owned(),
+        llm_reason: llm_reason.to_owned(),
+        action_hash,
+        rule_set_hash: rule_set_hash.to_owned(),
+        latency_us,
+        trace_id: trace_id.map(str::to_owned),
+        run_id,
+        dry_run,
+    }))
+}
+
+fn decision_from_stored(s: &str) -> hydra_core::Decision {
+    match s {
+        "allow" => hydra_core::Decision::Allow,
+        "needs_approval" => hydra_core::Decision::NeedsApproval,
+        _ => hydra_core::Decision::Deny,
+    }
+}
+
+/// Find the `decision_recorded` body for `run_id` by scanning stored
+/// events (same projection the CLI stateful path uses).
+fn find_decision(
+    events: &[hydra_store::StoredEvent],
+    run_id: &str,
+) -> Option<hydra_store::EventBody> {
+    for ev in events {
+        if let Ok(body) = hydra_store::parse_event_body(&ev.body) {
+            if body.kind == "decision_recorded" && body.run_id.as_deref() == Some(run_id) {
+                return Some(body);
+            }
+        }
+    }
+    None
+}
+
+/// Find the `approval_requested` body's `expires_at` for `run_id`, if any.
+fn find_expiry(events: &[hydra_store::StoredEvent], run_id: &str) -> Option<String> {
+    for ev in events {
+        if let Ok(body) = hydra_store::parse_event_body(&ev.body) {
+            if body.kind == "approval_requested" && body.run_id.as_deref() == Some(run_id) {
+                return body
+                    .data
+                    .get("expires_at")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
+    }
+    None
+}

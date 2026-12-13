@@ -1,17 +1,19 @@
 //! `hydra-cli` — the `hydra` binary crate.
 //!
 //! Phase 2.4 implements the stateless CLI surface (PRD §4.12):
-//! `init`, `check`, and `test`. Later commands (`serve`, `approve`,
-//! `reject`, `resolve`, `run`, `log`, `kill`) exist as fail-closed
-//! stubs that exit 2 and name the owning phase — behavior is never
+//! `init`, `check`, and `test`. Phase 3 adds stateful `check --db`
+//! and `log`; Phase 4 adds `serve`, `approve`, and `reject`. Later
+//! commands (`resolve`, `run`, `kill`) exist as fail-closed stubs
+//! that exit 2 and name the owning phase — behavior is never
 //! invented ahead of its phase (PRD §0).
 //!
 //! **Exit codes (PRD §4.12):** `check` exits 0 (allow), 1 (deny), 2
-//! (error), 3 (needs approval). `init`/`test` exit 0 on success and 2
-//! on error; `test` exits 1 when any case fails. The not-yet-built
-//! commands exit 2. `hydra --help` / `--version` use clap's standard
-//! codes.
+//! (error), 3 (needs approval). `init`/`test`/`serve`/`approve`/
+//! `reject` exit 0 on success and 2 on error (fail closed);
+//! `test` exits 1 when any case fails. The not-yet-built commands
+//! exit 2. `hydra --help` / `--version` use clap's standard codes.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -115,13 +117,17 @@ pub enum Command {
         #[arg(value_name = "TESTS_YAML")]
         tests: PathBuf,
     },
-    /// Start the HTTP daemon (Phase 4 — not yet implemented).
+    /// Start the HTTP daemon (§4.12).
     Serve {
-        /// Enable chaos endpoints (Phase 6 — not yet implemented).
+        /// Enable chaos endpoints (§4.12, Phase 6 tooling).
         #[arg(long)]
         chaos: bool,
+        /// Allow binding a non-loopback `listen` address over
+        /// plaintext HTTP (§4.11; refused by default).
+        #[arg(long)]
+        allow_insecure_listen: bool,
     },
-    /// Record a human approval (Phase 4 — not yet implemented).
+    /// Record a human approval (§4.12).
     Approve {
         /// Run id to approve.
         #[arg(value_name = "RUN_ID")]
@@ -130,7 +136,7 @@ pub enum Command {
         #[arg(long, value_name = "HASH")]
         hash: String,
     },
-    /// Record a human rejection (Phase 4 — not yet implemented).
+    /// Record a human rejection (§4.12).
     Reject {
         /// Run id to reject.
         #[arg(value_name = "RUN_ID")]
@@ -1004,6 +1010,151 @@ fn cmd_test(stack: &PolicyStack, tests_path: &Path) -> Result<u8, CliError> {
     })
 }
 
+/// `hydra serve` (§4.12): bootstrap the daemon from the resolved
+/// config and serve forever (§4.11 loopback guard applies). Relative
+/// config paths resolve against the current directory, as for every
+/// other command.
+fn cmd_serve(config_path: &Path, chaos: bool, allow_insecure_listen: bool) -> Result<u8, CliError> {
+    let config = HydraConfig::load_from_file(config_path)?;
+    let addr = config.listen();
+    let state = hydra_server::bootstrap(config, chaos)
+        .map_err(|e| msg(format!("daemon startup failed: {e}")))?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| msg(format!("failed to build tokio runtime: {e}")))?
+        .block_on(async move {
+            hydra_server::serve_with_tick(
+                addr,
+                state,
+                std::time::Duration::from_secs(60),
+                allow_insecure_listen,
+            )
+            .await
+        })
+        .map_err(|e| msg(format!("daemon exited with error: {e}")))?;
+    Ok(exit::OK)
+}
+
+/// Admin token source (§4.11/§4.12): `HYDRA_TOKEN` env var if set,
+/// else `<data_dir>/tokens.json`. Missing/unreadable -> fail closed
+/// (exit 2 with instructions, never a silent no-op).
+fn admin_token(data_dir: &Path) -> Result<String, CliError> {
+    if let Ok(token) = std::env::var("HYDRA_TOKEN") {
+        if !token.is_empty() {
+            return Ok(token);
+        }
+    }
+    let path = data_dir.join("tokens.json");
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        msg(format!(
+            "cannot read admin token from {} ({e}); set HYDRA_TOKEN or run \
+             `hydra init` — refusing to act without an admin token",
+            path.display()
+        ))
+    })?;
+    let file: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| msg(format!("malformed tokens file {}: {e}", path.display())))?;
+    file.get("admin")
+        .and_then(serde_json::Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            msg(format!(
+                "tokens file {} has no admin token; refusing to act",
+                path.display()
+            ))
+        })
+}
+
+/// Minimal plaintext HTTP/1.1 client for the admin approval
+/// endpoints (the daemon is loopback plaintext by default, §4.11 —
+/// no HTTP client dependency is added).
+fn http_post_json(
+    addr: std::net::SocketAddr,
+    path: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> Result<(u16, String), CliError> {
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let body_text = serde_json::to_string(body)
+        .map_err(|e| msg(format!("failed to serialize request: {e}")))?;
+    let mut stream = TcpStream::connect(addr).map_err(|e| {
+        msg(format!(
+            "cannot reach daemon at {addr} ({e}); is `hydra serve` running?"
+        ))
+    })?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| msg(format!("failed to set read timeout: {e}")))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| msg(format!("failed to set write timeout: {e}")))?;
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_text}",
+        body_text.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| msg(format!("failed to write request to daemon: {e}")))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| msg(format!("failed to read response from daemon: {e}")))?;
+    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| msg("malformed HTTP response from daemon"))?;
+    Ok((status, resp_body.to_owned()))
+}
+
+/// `hydra approve <run_id> --hash <action_hash>` (§4.12): POST the
+/// approval to the daemon with the admin token. `--hash` is required
+/// (clap) and must match the stored decision, else the daemon 409s
+/// with `action_hash_mismatch` and no state change.
+fn cmd_approve(config_path: &Path, run_id: &str, hash: &str) -> Result<u8, CliError> {
+    let config = HydraConfig::load_from_file(config_path)?;
+    let token = admin_token(config.data_dir())?;
+    let addr = config.listen();
+    let body = serde_json::json!({"approve": true, "action_hash": hash});
+    let path = format!("/v1/runs/{run_id}/approval");
+    let (status, resp_body) = http_post_json(addr, &path, &token, &body)?;
+    if (200..300).contains(&status) {
+        println!("approved {run_id} (action_hash {hash})");
+        return Ok(exit::OK);
+    }
+    Err(msg(format!(
+        "approval refused by daemon (HTTP {status}): {resp_body}"
+    )))
+}
+
+/// `hydra reject <run_id> [--note <text>]` (§4.12): POST the rejection
+/// (releases the cap reservation, T13).
+fn cmd_reject(config_path: &Path, run_id: &str, note: &Option<String>) -> Result<u8, CliError> {
+    let config = HydraConfig::load_from_file(config_path)?;
+    let token = admin_token(config.data_dir())?;
+    let addr = config.listen();
+    let mut body = serde_json::json!({"approve": false});
+    if let Some(note) = note {
+        body["note"] = serde_json::Value::String(note.clone());
+    }
+    let path = format!("/v1/runs/{run_id}/approval");
+    let (status, resp_body) = http_post_json(addr, &path, &token, &body)?;
+    if (200..300).contains(&status) {
+        println!("rejected {run_id}");
+        return Ok(exit::OK);
+    }
+    Err(msg(format!(
+        "rejection refused by daemon (HTTP {status}): {resp_body}"
+    )))
+}
+
 /// Fail-closed stub for commands owned by later phases (PRD §0).
 fn unimplemented(command: &str, phase: &str) -> CliError {
     msg(format!(
@@ -1025,9 +1176,12 @@ pub fn dispatch(cli: &Cli) -> Result<u8, CliError> {
             let stack = load_stack(&resolve_config_path(cli))?;
             cmd_test(&stack, tests)
         }
-        Command::Serve { .. } => Err(unimplemented("serve", "Phase 4")),
-        Command::Approve { .. } => Err(unimplemented("approve", "Phase 4")),
-        Command::Reject { .. } => Err(unimplemented("reject", "Phase 4")),
+        Command::Serve {
+            chaos,
+            allow_insecure_listen,
+        } => cmd_serve(&resolve_config_path(cli), *chaos, *allow_insecure_listen),
+        Command::Approve { run_id, hash } => cmd_approve(&resolve_config_path(cli), run_id, hash),
+        Command::Reject { run_id, note } => cmd_reject(&resolve_config_path(cli), run_id, note),
         Command::Resolve { .. } => Err(unimplemented("resolve", "Phase 5")),
         Command::Run { .. } => Err(unimplemented("run", "Phase 7")),
         Command::Log { follow, db, action } => {
