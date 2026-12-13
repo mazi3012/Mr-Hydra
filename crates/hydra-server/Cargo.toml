@@ -12,5 +12,24 @@ description = "Axum HTTP API, agent/admin bearer-token auth, embedded read-only 
 hydra-core = { path = "../hydra-core" }
 hydra-policy = { path = "../hydra-policy" }
 hydra-store = { path = "../hydra-store" }
-hydra-runtime = { path = "../hydra-runtime" }
-# Phase 4 adds axum and tokio per PRD section 3.2.
+
+axum = { version = "0.8", features = ["macros", "multipart"] }
+# Phase 4 SSE tail (`GET /v1/events` follow mode): `stream::unfold`
+# polling the store. Already in Cargo.lock transitively via axum.
+futures-util = "0.3"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+tower-http = { version = "0.5", features = ["trace"] }
+tracing = "0.1"
+thiserror = "1"
+
+[dev-dependencies]
+# Phase 4 integration tests (T09-T13) drive the real router over TCP.
+axum = { version = "0.8", features = ["macros", "multipart"] }
+hydra-core = { path = "../hydra-core" }
+hydra-policy = { path = "../hydra-policy" }
+hydra-store = { path = "../hydra-store" }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

@@ -16,7 +16,6 @@ path = "src/main.rs"
 hydra-core = { path = "../hydra-core" }
 hydra-policy = { path = "../hydra-policy" }
 hydra-store = { path = "../hydra-store" }
-hydra-runtime = { path = "../hydra-runtime" }
 hydra-server = { path = "../hydra-server" }
 # Phase 2.4 (PRD §3.2, §4.12): clap derive for the CLI surface. Pinned
 # to the newest cached release; `clap` is absent from the lockfile
@@ -31,6 +30,10 @@ rand = "=0.8.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+# Phase 4: `serve` runs the daemon on a tokio runtime; `approve` /
+# `reject` POST to it over a plain TCP HTTP/1.1 request (no HTTP
+# client dependency — the daemon is loopback plaintext by default).
+tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
 serde_json = "1.0"

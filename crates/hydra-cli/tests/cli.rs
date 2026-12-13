@@ -429,9 +429,6 @@ fn later_phase_commands_fail_closed_exit_2() {
     let dir = scratch_dir("stubs");
     init_ok(&dir);
     for (args, phase) in [
-        (vec!["serve"], "Phase 4"),
-        (vec!["approve", "run-1", "--hash", "abc"], "Phase 4"),
-        (vec!["reject", "run-1"], "Phase 4"),
         (
             vec!["resolve", "run-1", "--outcome", "failed", "--note", "x"],
             "Phase 5",
