@@ -1425,13 +1425,13 @@ fn cmd_telegram(config_path: &Path, action: &TelegramCommand) -> Result<u8, CliE
                 .map_err(telegram_cli_error)?;
             let rt = telegram_runtime();
             let (bot_id, username) = rt.block_on(client.get_me()).map_err(telegram_cli_error)?;
-            let offset = telegram::load_state(&data_dir)
-                .map_err(telegram_cli_error)?
-                .offset;
+            let persisted = telegram::load_state(&data_dir).map_err(telegram_cli_error)?;
+            let (offset, alert_seq) = (persisted.offset, persisted.alert_seq);
             println!("telegram: configured");
             println!("  bot: @{username} (id {bot_id})");
             println!("  owner chat id: {}", secrets.owner_chat_id);
             println!("  poll offset: {offset}");
+            println!("  last-alert seq: {alert_seq}");
             println!("  yaml telegram.enabled: {}", config.telegram().enabled);
             Ok(exit::OK)
         }
@@ -1549,7 +1549,21 @@ fn cmd_telegram_setup(
     }
     // Fresh poll baseline: discovery may already have consumed the
     // /start; the daemon resumes from offset 0 and dedupes by id.
-    let _ = telegram::save_state(data_dir, &TelegramState { offset: 0 });
+    // Written directly (not via `save_state`'s max-merge, which
+    // would keep the old offset): a new bot starts at 0. The alert
+    // cursor is preserved — it tracks the log tail, not the bot,
+    // and a re-setup must not re-alert history (§4.14).
+    let alert_seq = telegram::load_state(data_dir)
+        .map(|s| s.alert_seq)
+        .unwrap_or_default();
+    let _ = telegram::write_private(
+        &telegram::state_path(data_dir),
+        &serde_json::to_string(&TelegramState {
+            offset: 0,
+            alert_seq,
+        })
+        .unwrap_or_default(),
+    );
     println!("telegram configured:");
     println!("  bot: @{username} (id {bot_id})");
     println!("  owner chat id: {owner_chat_id}");
@@ -1586,9 +1600,14 @@ fn discover_owner_chat(
         if let Some(max_id) = max_id {
             offset = max_id.saturating_add(1);
         }
-        for msg in &batch {
-            if msg.chat_type == "private" && !msg.text.trim().is_empty() {
-                return Ok(msg.chat_id);
+        for update in &batch {
+            // Setup discovery listens for text messages only; button
+            // taps (callback queries) cannot identify the owner chat
+            // here and are skipped (Phase 8.2).
+            if let hydra_server::telegram::IncomingUpdate::Message(msg) = update {
+                if msg.chat_type == "private" && !msg.text.trim().is_empty() {
+                    return Ok(msg.chat_id);
+                }
             }
         }
     }

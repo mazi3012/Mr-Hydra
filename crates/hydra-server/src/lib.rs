@@ -1065,12 +1065,46 @@ async fn post_approval(
 ) -> ApiResult<Json<ApprovalResponse>> {
     require_role(&headers, &state.tokens, Role::Admin)?;
     let mut store = state.store.lock().await;
+    // HTTP admin actions record the legacy `admin` identity; the
+    // Telegram control plane (Phase 8.2, §4.14) threads
+    // `telegram:<chat_id>` through the same core below.
+    apply_approval(
+        &state,
+        &mut store,
+        &run_id,
+        payload.approve,
+        payload.action_hash.as_deref(),
+        payload.note.as_deref(),
+        "admin",
+    )
+    .await
+    .map(Json)
+}
+
+/// Shared approval core (§4.11/§4.9/§4.14): the single implementation
+/// behind both `POST /v1/runs/{run_id}/approval` (approver `"admin"`)
+/// and the Telegram `/approve`/`/reject`/button paths (approver
+/// `"telegram:<chat_id>"`). The caller holds the store lock and has
+/// already authenticated (admin token for HTTP; owner-chat allowlist
+/// for Telegram). Hash fence, lazy expiry sweep, grant-executes, and
+/// workflow-parent resume live here exactly once — the button/chat
+/// is advisory, this gate is authoritative (§4.14).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_approval(
+    state: &Arc<DaemonState>,
+    store: &mut EventStore,
+    run_id: &str,
+    approve: bool,
+    supplied_hash: Option<&str>,
+    note: Option<&str>,
+    approver: &str,
+) -> ApiResult<ApprovalResponse> {
     // Lazy expiry sweep before acting (§4.9).
-    sweep_expired(&mut store, &run_id)?;
+    sweep_expired(store, run_id)?;
     let rec = store
         .state()
         .runs
-        .get(&run_id)
+        .get(run_id)
         .cloned()
         .ok_or_else(|| err_404(&format!("run {run_id} not found")))?;
     if rec.state != hydra_core::RunState::PendingApproval {
@@ -1085,11 +1119,11 @@ async fn post_approval(
     let events = store
         .read_all()
         .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
-    let body = find_decision(&events, &run_id)
+    let body = find_decision(&events, run_id)
         .ok_or_else(|| err_500("run without decision_recorded (internal inconsistency)"))?;
     let stored_hash = body.action_hash.clone().unwrap_or_default();
-    if payload.approve {
-        match payload.action_hash.as_deref() {
+    if approve {
+        match supplied_hash {
             Some(hash) if hash == stored_hash.as_str() => {}
             _ => {
                 return Err(err_409(
@@ -1100,20 +1134,13 @@ async fn post_approval(
         }
     }
 
-    let outcome = if payload.approve {
+    let outcome = if approve {
         hydra_store::ApprovalOutcome::Granted
     } else {
         hydra_store::ApprovalOutcome::Rejected
     };
-    hydra_store::append_approval(
-        &mut store,
-        &run_id,
-        outcome,
-        "admin",
-        payload.note.as_deref(),
-        &stored_hash,
-    )
-    .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
+    hydra_store::append_approval(store, run_id, outcome, approver, note, &stored_hash)
+        .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
 
     // Safe execution (§4.9): a granted approval resumes execution in
     // the same request (run is now `approved`; the executor commits
@@ -1125,30 +1152,25 @@ async fn post_approval(
     let is_workflow_sub = store
         .state()
         .runs
-        .get(&run_id)
+        .get(run_id)
         .map(|r| r.request_id.contains("-propose-"))
         .unwrap_or(false);
-    if payload.approve {
+    if approve {
         let mut executor = state.executor.lock().await;
         executor
-            .execute_run(&mut store, &run_id)
+            .execute_run(store, run_id)
             .await
             .map_err(|e| server_err_to_response(ServerError::Execution(e)))?;
     }
     if is_workflow_sub {
-        resume_parent_workflow(&state, &mut store, &run_id).await; // best effort; see fn
+        resume_parent_workflow(state, store, run_id).await; // best effort; see fn
     }
 
-    Ok(Json(ApprovalResponse {
-        status: if payload.approve {
-            "approved"
-        } else {
-            "rejected"
-        }
-        .to_owned(),
-        run_id,
+    Ok(ApprovalResponse {
+        status: if approve { "approved" } else { "rejected" }.to_owned(),
+        run_id: run_id.to_owned(),
         action_hash: stored_hash,
-    }))
+    })
 }
 
 /// Resume a parent workflow after its sub-run approval decision
@@ -1207,20 +1229,35 @@ async fn post_resolve(
     Json(payload): Json<ResolveRequest>,
 ) -> ApiResult<Json<ResolveResponse>> {
     require_role(&headers, &state.tokens, Role::Admin)?;
-    if payload.outcome != "succeeded" && payload.outcome != "failed" {
+    let mut store = state.store.lock().await;
+    apply_resolve(&mut store, &run_id, &payload.outcome, &payload.note).map(Json)
+}
+
+/// Shared resolve core (§4.11/§4.9/§4.14): behind both
+/// `POST /v1/runs/{run_id}/resolve` and Telegram `/resolve`. The
+/// caller holds the store lock and has already authenticated. The
+/// note is validated here (required, non-empty) and carried in the
+/// daemon's structured log by the caller — §4.8's `run_state_changed`
+/// shape has no note field and is unchanged (§4.14).
+pub(crate) fn apply_resolve(
+    store: &mut EventStore,
+    run_id: &str,
+    outcome: &str,
+    note: &str,
+) -> ApiResult<ResolveResponse> {
+    if outcome != "succeeded" && outcome != "failed" {
         return Err(err_400(
             "`outcome` must be \"succeeded\" or \"failed\"",
             "invalid_outcome",
         ));
     }
-    if payload.note.trim().is_empty() {
+    if note.trim().is_empty() {
         return Err(err_400("`note` is required", "invalid_body"));
     }
-    let mut store = state.store.lock().await;
     let rec = store
         .state()
         .runs
-        .get(&run_id)
+        .get(run_id)
         .cloned()
         .ok_or_else(|| err_404(&format!("run {run_id} not found")))?;
     if rec.state != hydra_core::RunState::NeedsReconciliation {
@@ -1229,13 +1266,13 @@ async fn post_resolve(
             "illegal_state_transition",
         ));
     }
-    hydra_store::append_resolve(&mut store, &run_id, &payload.outcome, &payload.note)
+    hydra_store::append_resolve(store, run_id, outcome, note)
         .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
-    Ok(Json(ResolveResponse {
+    Ok(ResolveResponse {
         status: "resolved".to_owned(),
-        run_id,
-        outcome: payload.outcome,
-    }))
+        run_id: run_id.to_owned(),
+        outcome: outcome.to_owned(),
+    })
 }
 
 /// `GET /v1/events?after=` (admin): redacted event pages (§4.11).
@@ -1604,7 +1641,10 @@ pub async fn serve_with_tick(
     // allowlist leaves Telegram disabled with a loud warning — the
     // HTTP daemon below is unaffected either way.
     let telegram_task = match telegram::poll_loop_config(&state) {
-        Ok(Some(cfg)) => Some(tokio::spawn(telegram::run_poll_loop(state.clone(), cfg))),
+        Ok(Some(cfg)) => Some((
+            tokio::spawn(telegram::run_poll_loop(state.clone(), cfg.clone())),
+            tokio::spawn(telegram::run_alert_watcher(state.clone(), cfg)),
+        )),
         Ok(None) => None,
         Err(e) => {
             warn!("telegram disabled: {e} (HTTP daemon unaffected)");
@@ -1633,8 +1673,9 @@ pub async fn serve_with_tick(
     );
     let result = axum::serve(listener, app).await.map_err(ServerError::Io);
     tick.abort();
-    if let Some(task) = telegram_task {
-        task.abort();
+    if let Some((poll_task, alert_task)) = telegram_task {
+        poll_task.abort();
+        alert_task.abort();
     }
     result
 }
