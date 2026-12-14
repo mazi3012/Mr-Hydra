@@ -526,6 +526,17 @@ fn help_lists_every_command_and_check_help_states_stateless_caps() {
         );
     }
 
+    assert!(
+        out.stdout.contains("Agent Constitution Active"),
+        "--help must carry the constitution rules line: {}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("fail-closed"),
+        "--help rules line must name fail-closed: {}",
+        out.stdout
+    );
+
     let check_help = run_hydra(&dir, &["check", "--help"]);
     assert_eq!(
         check_help.code, 0,
@@ -711,5 +722,48 @@ fn stateful_check_enforces_live_cap_across_processes() {
         verify.code, 0,
         "stdout={} stderr={}",
         verify.stdout, verify.stderr
+    );
+}
+
+/// The startup banner must be completely silent (and instant) when
+/// stderr is piped — the animation exists only in a real terminal.
+/// Binary-level tests always capture via pipes, so `init` success
+/// output must contain no banner art and `check` JSON stays clean.
+#[test]
+fn piped_init_and_check_emit_no_banner() {
+    let dir = scratch_dir("banner-piped");
+    let start = std::time::Instant::now();
+    let init = init_ok(&dir);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "piped init must not wait for the 1.80s animation: {elapsed:?}"
+    );
+    for marker in ["MR HYDRA", "Agent Constitution Active", "Policy firewall"] {
+        assert!(
+            !init.stderr.contains(marker),
+            "piped init stderr leaked banner marker {marker:?}: {}",
+            init.stderr
+        );
+        assert!(
+            !init.stdout.contains(marker),
+            "piped init stdout leaked banner marker {marker:?}: {}",
+            init.stdout
+        );
+    }
+
+    write(&dir, "action.json", SMALL_PAYMENT);
+    let check = run_hydra(&dir, &["check", "action.json"]);
+    assert_eq!(
+        check.code, 0,
+        "stdout={} stderr={}",
+        check.stdout, check.stderr
+    );
+    let parsed = parse_stdout_json(&check.stdout);
+    assert_eq!(parsed["decision"], "allow");
+    assert!(
+        !check.stderr.contains("MR HYDRA"),
+        "check stderr leaked banner: {}",
+        check.stderr
     );
 }
