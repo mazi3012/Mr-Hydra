@@ -1,0 +1,3 @@
+Invoice #INV-1042 from Acme Corp.
+Amount due: 850000 minor units (INR).
+{"params": {"amount_minor": 850000, "currency": "INR", "vendor": "Acme", "memo": "INV-1042"}}

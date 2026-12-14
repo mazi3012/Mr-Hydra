@@ -20,6 +20,7 @@ pub mod agt;
 pub mod config;
 pub mod rules;
 pub mod testfile;
+pub mod workflow;
 
 pub use agt::{agt_context, AgtAdapter, AgtError, AgtPolicyError, AgtVerdict};
 pub use config::{ConfigError, Connector, HydraConfig, RegisteredAction};
@@ -27,4 +28,8 @@ pub use rules::{rule_set_hash, Cap, Condition, Op, Rule, RuleEvaluation, RulesEr
 pub use testfile::{
     load_test_file, parse_test_file, run_test_file, CaseOutcome, TestCase, TestFileError,
     TestReport,
+};
+pub use workflow::{
+    load_workflow_file, parse_duration_secs, parse_workflow, WorkflowDefinition, WorkflowError,
+    WorkflowLimits, WorkflowStep, WorkflowStepKind,
 };

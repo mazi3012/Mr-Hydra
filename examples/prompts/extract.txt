@@ -1,0 +1,2 @@
+Extract the payment parameters from the invoice text below.
+Respond with a JSON object of the form {"params": {...}}.

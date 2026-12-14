@@ -165,6 +165,8 @@ fn build_state_with_chaos(dir: &Path, chaos_enabled: bool) -> Arc<DaemonState> {
         chaos_enabled,
         store: TokioMutex::new(store),
         executor: TokioMutex::new(executor),
+        llm_adapters: std::collections::HashMap::new(),
+        workflow_paths: TokioMutex::new(std::collections::HashMap::new()),
     })
 }
 

@@ -1,0 +1,31 @@
+# Invoice-pay demo workflow (PRD §4.13, Phase 7 exit gate).
+#
+# Run it:
+#   hydra init --dir .            # in a scratch workspace
+#   cp examples/invoice.yaml examples/prompts examples/samples .
+#   hydra serve                   # daemon (loopback)
+#   hydra run invoice.yaml        # submits to the daemon
+#
+# The mock LLM returns the `params` object found in the input file
+# (see `MockLlmAdapter` in crates/hydra-runtime/src/llm.rs), so the
+# proposal is fully deterministic and offline.
+version: 1
+name: invoice-pay
+limits:
+  max_attempts: 3
+  max_tokens: 8000
+steps:
+  - id: extract
+    type: llm
+    prompt_file: prompts/extract.txt
+    input_file: samples/invoice.txt
+  - id: propose
+    type: propose_action
+    action_type: payment.create
+    from: extract
+  - id: approval
+    type: wait_approval
+    expires_in: 24h
+  - id: pay
+    type: execute
+    from: propose

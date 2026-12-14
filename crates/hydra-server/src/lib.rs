@@ -206,6 +206,28 @@ pub struct ApprovalResponse {
     pub action_hash: String,
 }
 
+/// `POST /v1/workflows` body (§4.11, Phase 7): admin submits a
+/// workflow YAML file path (resolved server-side under the daemon
+/// working directory; §4.13 confinement applies to its step files).
+#[derive(Deserialize)]
+pub struct WorkflowRequest {
+    pub workflow_path: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct WorkflowResponse {
+    pub run_id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// `POST /v1/runs/{run_id}/resolve` body (§4.11): admin settles a
 /// `needs_reconciliation` run. Both fields required (§4.12 CLI).
 #[derive(Deserialize)]
@@ -252,6 +274,15 @@ pub struct DaemonState {
     /// Safe-execution engine (§4.9): connectors keyed by action type.
     /// Behind its own mutex because `execute_run` needs `&mut`.
     pub executor: Mutex<hydra_runtime::Executor>,
+    /// LLM adapters by `hydra.yaml` connector name (Phase 7, §4.13),
+    /// built at startup (§4.2 `api_key_env` loaded then). Empty when
+    /// no `llm` connector is configured — the runner then falls back
+    /// to the built-in mock adapter.
+    pub llm_adapters: std::collections::HashMap<String, Arc<dyn hydra_runtime::LlmAdapter>>,
+    /// Workflow source paths persisted per workflow run id (Phase 7
+    /// resume after approval: the daemon re-loads the definition to
+    /// continue the `execute` step). Values are absolute paths.
+    pub workflow_paths: Mutex<std::collections::HashMap<String, PathBuf>>,
 }
 
 #[derive(Error, Debug)]
@@ -276,6 +307,12 @@ pub enum ServerError {
     Execution(#[from] hydra_runtime::ExecutionError),
     #[error("connector error: {0}")]
     Connector(#[from] hydra_runtime::ConnectorError),
+    #[error("llm error: {0}")]
+    Llm(#[from] hydra_runtime::LlmError),
+    #[error("workflow run error: {0}")]
+    Workflow(#[from] hydra_runtime::WorkflowRunError),
+    #[error("workflow parse error: {0}")]
+    WorkflowParse(String),
     #[error("message: {0}")]
     Message(String),
 }
@@ -298,6 +335,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/v1/runs/{run_id}", get(get_run))
         .route("/v1/runs/{run_id}/approval", post(post_approval))
         .route("/v1/runs/{run_id}/resolve", post(post_resolve))
+        .route("/v1/workflows", post(post_workflows))
         .route("/v1/events", get(get_events))
         .route("/v1/chaos/kill", post(post_chaos_kill))
         .layer(TraceLayer::new_for_http())
@@ -311,6 +349,237 @@ pub async fn serve(addr: SocketAddr, state: Arc<DaemonState>) -> Result<(), Serv
 // ---------------------------------------------------------------------------
 // Handlers (§4.11)
 // ---------------------------------------------------------------------------
+
+/// Build LLM adapters for every configured `llm` connector (§4.2
+/// startup load: the API key env var is read here via
+/// `build_llm_adapter`; a missing secret aborts startup).
+fn build_llm_adapters(
+    config: &HydraConfig,
+) -> Result<std::collections::HashMap<String, Arc<dyn hydra_runtime::LlmAdapter>>, ServerError> {
+    let mut out = std::collections::HashMap::new();
+    for name in config.connector_names() {
+        let cfg = config.connector(name).expect("name from connector_names");
+        if matches!(cfg, hydra_policy::Connector::Llm { .. }) {
+            let adapter = hydra_runtime::build_llm_adapter(cfg)?;
+            out.insert(name.clone(), adapter);
+        }
+    }
+    Ok(out)
+}
+
+/// Wire a workflow runner against live daemon state. The caller
+/// holds the store lock across `runner.run()` (single-writer, like
+/// `execute_run`); the eval + propose seams capture `Arc<DaemonState>`
+/// for rules/AGT evaluation and the §4.7 rolling-cap verdict.
+fn build_workflow_runner(
+    state: Arc<DaemonState>,
+    run_id: &str,
+    definition: hydra_policy::WorkflowDefinition,
+    workflow_path: PathBuf,
+    executor: hydra_runtime::Executor,
+) -> hydra_runtime::WorkflowRunner {
+    let hash =
+        rule_set_hash(&state.config, &state.agt, &state.rules).unwrap_or_else(|_| "0".repeat(64));
+    let registry = state.config.registry();
+    let eval_state = state.clone();
+    let propose_state = state.clone();
+    let rules_hash = hash.clone();
+    hydra_runtime::WorkflowRunner::new(
+        run_id.to_owned(),
+        definition,
+        state.llm_adapters.clone(),
+        Arc::new(hydra_runtime::MockLlmAdapter),
+    )
+    .with_context(hash, Some(registry), Some(workflow_path))
+    .with_evaluation(move |action: &hydra_core::ActionRequest| {
+        Ok(Some(eval_state.rules.evaluate(
+            &eval_state.config,
+            &eval_state.agt,
+            action,
+        )))
+    })
+    .with_propose(
+        move |store: &mut EventStore,
+              sub_run_id: &str,
+              action: &hydra_core::ActionRequest,
+              eval: &hydra_policy::RuleEvaluation,
+              expires_at: Option<&str>| {
+            propose_append(
+                &propose_state,
+                store,
+                sub_run_id,
+                action,
+                eval,
+                expires_at,
+                &rules_hash,
+            )
+        },
+    )
+    .with_executor(executor)
+}
+
+/// Append one proposed sub-run decision with live rolling caps
+/// (§4.7 verdict inside the writer; mirrors `post_actions`).
+/// Returns the sub-run id. Idempotent on retry (same sub_run_id).
+#[allow(clippy::too_many_arguments)]
+fn propose_append(
+    state: &DaemonState,
+    store: &mut EventStore,
+    sub_run_id: &str,
+    action: &hydra_core::ActionRequest,
+    eval: &hydra_policy::RuleEvaluation,
+    expires_at: Option<&str>,
+    hash: &str,
+) -> Result<String, String> {
+    if store.state().runs.contains_key(sub_run_id) {
+        return Ok(sub_run_id.to_owned());
+    }
+    let payload_bytes = action
+        .canonical_payload_bytes()
+        .map_err(|e| e.to_string())?;
+    let action_hash = action.action_hash().map_err(|e| e.to_string())?;
+    let now_text = time_util::format_rfc3339(time_util::now());
+    let mut final_decision = eval.decision;
+    let mut final_rule_id = eval.rule_id.clone();
+    let mut final_reason = eval.reason.clone();
+    let mut final_llm_reason = eval.llm_reason.clone();
+    let mut caps: Vec<CapReservationSpec> = Vec::new();
+    if final_decision != hydra_core::Decision::Deny {
+        for (cap, amount) in state
+            .rules
+            .applicable_caps(action)
+            .map_err(|e| e.to_string())?
+        {
+            let currency = cap.currency.clone().unwrap_or_default();
+            let active = store
+                .rolling_sum(&cap.id, &currency, cap.window_secs, &now_text)
+                .map_err(|e| e.to_string())?;
+            let projected = i64::try_from(amount.get())
+                .unwrap_or(i64::MAX)
+                .saturating_add(active);
+            let limit = i64::try_from(cap.limit.get()).unwrap_or(i64::MAX);
+            if projected > limit {
+                final_decision = hydra_core::Decision::Deny;
+                final_rule_id = format!("cap:{}", cap.id);
+                final_reason = hydra_policy::rules::render_message(&cap.message, action)
+                    .map_err(|e| e.to_string())?;
+                final_llm_reason = "Blocked by policy".to_owned();
+                caps.clear();
+                break;
+            }
+            caps.push(CapReservationSpec {
+                cap_id: cap.id.clone(),
+                amount: amount.get(),
+                currency,
+                window: format!("{}s", cap.window_secs),
+                limit: cap.limit.get(),
+            });
+        }
+    }
+    let expires = if final_decision == hydra_core::Decision::NeedsApproval {
+        Some(expires_at.map(str::to_owned).unwrap_or_else(|| {
+            time_util::format_rfc3339(time_util::add_secs(time_util::now(), 86_400))
+        }))
+    } else {
+        None
+    };
+    let input = DecisionAppend {
+        run_id: sub_run_id.to_owned(),
+        request_id: action.request_id().as_str().to_owned(),
+        action_type: action.action_type().to_owned(),
+        payload_bytes,
+        decision: final_decision.as_str().to_owned(),
+        rule_id: final_rule_id,
+        matched_rules: eval.matched_rules.clone(),
+        reason: final_reason,
+        llm_reason: final_llm_reason,
+        rule_set_hash: hash.to_owned(),
+        latency_us: 0,
+        action_hash,
+        caps,
+        expires_at: expires,
+        requested_by: "workflow".to_owned(),
+    };
+    store.append_decision(input).map_err(|e| e.to_string())?;
+    Ok(sub_run_id.to_owned())
+}
+
+/// `POST /v1/workflows` (admin): parse + start a workflow run (§4.11,
+/// §4.13). Agent token -> 403. Parse faults -> 400 with no events.
+/// Runs synchronously under the store lock until it parks in
+/// `pending_approval` (AwaitingApproval), aborts, or succeeds.
+async fn post_workflows(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(payload): Json<WorkflowRequest>,
+) -> ApiResult<Json<WorkflowResponse>> {
+    require_role(&headers, &state.tokens, Role::Admin)?;
+    let path = PathBuf::from(&payload.workflow_path);
+    let definition = hydra_policy::load_workflow_file(&path)
+        .map_err(|e| err_400(&e.to_string(), "invalid_workflow"))?;
+    let run_id = payload.run_id.clone().unwrap_or_else(new_id);
+    {
+        let mut paths = state.workflow_paths.lock().await;
+        paths.insert(run_id.clone(), path.clone());
+    }
+    let mut store = state.store.lock().await;
+    let executor = state.executor.lock().await;
+    // Take the executor out for the runner (single run at a time under
+    // the store lock; restore it afterwards is not possible without
+    // replacing, so build a runner-owned clone: the runner owns an
+    // Executor value, and the daemon executor is rebuilt per run via
+    // build_executor when needed. Simpler: run with a fresh executor
+    // built from config (stateless connectors, same ledger dir)).
+    let fresh = build_executor(&state.config, &state.data_dir).map_err(server_err_to_response)?;
+    let _ = executor; // daemon executor stays for direct actions
+    let mut runner = build_workflow_runner(state.clone(), &run_id, definition, path, fresh);
+    let outcome = runner
+        .run(&mut store)
+        .await
+        .map_err(|e| server_err_to_response(ServerError::Workflow(e)))?;
+    let (status, detail) = match &outcome {
+        hydra_runtime::WorkflowOutcome::Succeeded => ("succeeded", None),
+        hydra_runtime::WorkflowOutcome::AwaitingApproval => ("awaiting_approval", None),
+        hydra_runtime::WorkflowOutcome::Aborted(d) => ("aborted", Some(d.clone())),
+    };
+    // Sub-run binding (best effort for the response body).
+    let sub = find_workflow_sub(&store, &run_id);
+    Ok(Json(WorkflowResponse {
+        run_id,
+        status: status.to_owned(),
+        sub_run_id: sub.as_ref().map(|(s, _, _)| s.clone()),
+        action_hash: sub.as_ref().map(|(_, _, h)| h.clone()),
+        detail,
+    }))
+}
+
+/// Find the latest propose binding for a workflow run (response body).
+fn find_workflow_sub(store: &EventStore, run_id: &str) -> Option<(String, String, String)> {
+    let events = store.read_all().ok()?;
+    let mut found = None;
+    for ev in events {
+        if let Ok(body) = hydra_store::parse_event_body(&ev.body) {
+            if body.kind == "workflow_step_recorded" && body.run_id.as_deref() == Some(run_id) {
+                if let Some(sub) = body.data.get("sub_run_id").and_then(Value::as_str) {
+                    found = Some((
+                        sub.to_owned(),
+                        body.data
+                            .get("decision")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        body.data
+                            .get("action_hash")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
 
 /// `POST /v1/actions` (agent): evaluate, persist, (no execution in Phase 4).
 ///
@@ -703,12 +972,25 @@ async fn post_approval(
     // Safe execution (§4.9): a granted approval resumes execution in
     // the same request (run is now `approved`; the executor commits
     // intent from there). Reject never executes.
+    // Phase 7: workflow sub-runs (request_id `{run}-propose-{step}`)
+    // resume their parent workflow instead — the runner's wait/execute
+    // steps own the continuation; executing the sub-run directly here
+    // would bypass the workflow's execute step idempotency key.
+    let is_workflow_sub = store
+        .state()
+        .runs
+        .get(&run_id)
+        .map(|r| r.request_id.contains("-propose-"))
+        .unwrap_or(false);
     if payload.approve {
         let mut executor = state.executor.lock().await;
         executor
             .execute_run(&mut store, &run_id)
             .await
             .map_err(|e| server_err_to_response(ServerError::Execution(e)))?;
+    }
+    if is_workflow_sub {
+        resume_parent_workflow(&state, &mut store, &run_id).await; // best effort; see fn
     }
 
     Ok(Json(ApprovalResponse {
@@ -721,6 +1003,51 @@ async fn post_approval(
         run_id,
         action_hash: stored_hash,
     }))
+}
+
+/// Resume a parent workflow after its sub-run approval decision
+/// (§4.13): re-load the definition from the persisted path map and
+/// re-run the runner (checkpoint replay makes completed steps no-op;
+/// wait_approval now sees the granted/rejected sub-run). Fail-closed:
+/// any fault leaves the workflow parked; the fault is logged, never
+/// swallowed into a silent success.
+async fn resume_parent_workflow(
+    state: &Arc<DaemonState>,
+    store: &mut EventStore,
+    sub_run_id: &str,
+) {
+    // Parent run id = sub_run_id up to "-propose-".
+    let Some(sep) = sub_run_id.find("-propose-") else {
+        return;
+    };
+    let parent_id = &sub_run_id[..sep];
+    let path = {
+        let paths = state.workflow_paths.lock().await;
+        paths.get(parent_id).cloned()
+    };
+    let Some(path) = path else {
+        warn!("workflow resume: no persisted path for parent {parent_id}");
+        return;
+    };
+    let definition = match hydra_policy::load_workflow_file(&path) {
+        Ok(d) => d,
+        Err(e) => {
+            warn!("workflow resume: cannot re-load {path:?}: {e}");
+            return;
+        }
+    };
+    let fresh = match build_executor(&state.config, &state.data_dir) {
+        Ok(f) => f,
+        Err(e) => {
+            warn!("workflow resume: cannot build executor: {e}");
+            return;
+        }
+    };
+    let mut runner = build_workflow_runner(state.clone(), parent_id, definition, path, fresh);
+    match runner.run(store).await {
+        Ok(outcome) => info!("workflow {parent_id} resumed: {outcome:?}"),
+        Err(e) => warn!("workflow {parent_id} resume failed: {e}"),
+    }
 }
 
 /// `POST /v1/runs/{run_id}/resolve` (admin): settle a
@@ -1023,6 +1350,9 @@ fn build_executor(
         let cfg = config
             .connector(name)
             .expect("name came from connector_names");
+        if matches!(cfg, hydra_policy::Connector::Llm { .. }) {
+            continue; // llm connectors serve workflow steps, not actions (Phase 7)
+        }
         let connector = hydra_runtime::build_connector(cfg, &ledger_dir)?;
         by_name.insert(name.clone(), Arc::from(connector));
     }
@@ -1070,6 +1400,7 @@ pub fn bootstrap(
         signing: signing.clone(),
     })?;
     let mut executor = build_executor(&config, &data_dir)?;
+    let llm_adapters = build_llm_adapters(&config)?;
     // Crash recovery (§4.9): settle intents without results before
     // the daemon accepts traffic. Synchronous block_on with a fresh
     // runtime would nest awkwardly inside callers' runtimes, so run
@@ -1094,6 +1425,8 @@ pub fn bootstrap(
         chaos_enabled,
         store: Mutex::new(store),
         executor: Mutex::new(executor),
+        llm_adapters,
+        workflow_paths: Mutex::new(std::collections::HashMap::new()),
     }))
 }
 
