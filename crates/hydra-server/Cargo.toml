@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Axum HTTP API, agent/admin bearer-token auth, embedded read-only dashboard (PRD sections 4.1-4.4, 8.1-8.2)"
+description = "Axum HTTP API, agent/admin bearer-token auth, Telegram operator control plane (PRD sections 4.11, 4.14)"
 
 [dependencies]
 hydra-core = { path = "../hydra-core" }
