@@ -182,6 +182,14 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<LogCommand>,
     },
+    /// Telegram operator control plane (§4.14, Phase 8.1): terminal
+    /// setup (`setup`), test message (`test`), and configuration
+    /// report (`status`). Read-only chat surface; approvals arrive
+    /// in Phase 8.2.
+    Telegram {
+        #[command(subcommand)]
+        action: TelegramCommand,
+    },
     /// Inject a worker panic/crash (requires `serve --chaos`, §4.12).
     Kill {
         /// Worker name to fault.
@@ -192,6 +200,36 @@ pub enum Command {
         #[arg(long, value_name = "MODE", value_parser = ["panic", "crash"], default_value = "panic")]
         mode: String,
     },
+}
+
+/// `hydra telegram` subcommands (§4.14, Phase 8.1).
+#[derive(Debug, Subcommand)]
+pub enum TelegramCommand {
+    /// Connect Telegram: collect the bot token (no-echo prompt or
+    /// env var), validate it via `getMe`, discover/confirm the owner
+    /// chat id, send a test message, and only then write
+    /// `<data_dir>/telegram.json` (0600). Never overwrites an
+    /// existing file without `--force`; prints only the bot username
+    /// and chat id — never the token.
+    Setup {
+        /// Owner chat id. Skips `/start` discovery when given.
+        #[arg(long, value_name = "ID")]
+        chat_id: Option<i64>,
+        /// Env var holding the bot token instead of prompting
+        /// (default: `HYDRA_TELEGRAM_BOT_TOKEN`).
+        #[arg(long, value_name = "VAR")]
+        token_env: Option<String>,
+        /// Overwrite an existing `<data_dir>/telegram.json`.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Re-send the setup test message to the configured owner chat.
+    /// Exit 2 when unconfigured (never a silent no-op).
+    Test,
+    /// Report configuration: bot username, owner chat id, persisted
+    /// poll offset (the token is never shown). Exit 2 when
+    /// unconfigured.
+    Status,
 }
 
 /// `hydra log` subcommands (PRD §4.12: `hydra log [-f]` /
@@ -1025,6 +1063,18 @@ fn cmd_test(stack: &PolicyStack, tests_path: &Path) -> Result<u8, CliError> {
 /// config paths resolve against the current directory, as for every
 /// other command.
 fn cmd_serve(config_path: &Path, chaos: bool, allow_insecure_listen: bool) -> Result<u8, CliError> {
+    // Install the daemon's tracing subscriber (Phase 8.1 smoke fix,
+    // §4.14): without it every `warn!`/`info!` in hydra-server (the
+    // §4.11 non-loopback warning, the approval sweep, and the loud
+    // "telegram polling enabled/disabled" lines) is silently dropped.
+    // Fixed INFO level on stderr; the `env-filter` feature is
+    // deliberately not enabled, so `RUST_LOG` cannot silence the
+    // warnings.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
+        .with_target(true)
+        .with_writer(std::io::stderr)
+        .try_init();
     let config = HydraConfig::load_from_file(config_path)?;
     let addr = config.listen();
     let state = hydra_server::bootstrap(config, chaos)
@@ -1290,6 +1340,279 @@ fn unimplemented(command: &str, phase: &str) -> CliError {
     ))
 }
 
+/// Map a sanitized [`hydra_server::telegram::TelegramError`] to a CLI
+/// error. The variant text never contains the bot token (§4.14).
+fn telegram_cli_error(e: hydra_server::telegram::TelegramError) -> CliError {
+    msg(format!("telegram: {e}"))
+}
+
+/// Read one line with terminal echo disabled (Unix `termios` via
+/// `libc`); the prompt goes to stderr. Always restores the terminal
+/// flags, even on read error. On non-Unix there is no portable echo
+/// control (documented limitation; the daemon target is Linux).
+fn prompt_secret_no_echo(prompt: &str) -> Result<String, CliError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = std::io::stdin().as_raw_fd();
+        // SAFETY: tcgetattr/tcsetattr on stdin's fd with a valid
+        // termios buffer; failure just means "not a tty" -> read
+        // anyway without echo control (tests pipe stdin).
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        let have_termios = unsafe { libc::tcgetattr(fd, &mut orig) } == 0;
+        if have_termios {
+            let mut noecho = orig;
+            noecho.c_lflag &= !libc::ECHO;
+            let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) };
+        }
+        let read_result = (|| -> Result<String, CliError> {
+            eprint!("{prompt}");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(CliError::Io)?;
+            Ok(line.trim().to_owned())
+        })();
+        if have_termios {
+            let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
+        }
+        let _ = writeln!(std::io::stderr());
+        read_result
+    }
+    #[cfg(not(unix))]
+    {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(CliError::Io)?;
+        Ok(line.trim().to_owned())
+    }
+}
+
+/// Test message sent by `hydra telegram setup` / `test` (§4.14).
+const TELEGRAM_TEST_MESSAGE: &str = "Hydra connected. Send /status, /runs, or /run <run_id> here. \
+Approvals from chat arrive in a later step.";
+
+fn telegram_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime builds")
+}
+
+/// `hydra telegram setup|test|status` (§4.14, Phase 8.1). `setup`
+/// is fail-closed and write-last (see [`cmd_telegram_setup`]); any
+/// failure exits 2 having written nothing.
+fn cmd_telegram(config_path: &Path, action: &TelegramCommand) -> Result<u8, CliError> {
+    use hydra_server::telegram::{self, BotClient};
+    let config = HydraConfig::load_from_file(config_path)?;
+    let data_dir = config.data_dir().to_path_buf();
+    let secrets_file = telegram::secrets_path(&data_dir);
+    match action {
+        TelegramCommand::Status => {
+            let secrets = telegram::load_secrets(&data_dir)
+                .map_err(telegram_cli_error)?
+                .ok_or_else(|| {
+                    msg(format!(
+                        "telegram is not configured (no {}); run `hydra telegram setup`",
+                        secrets_file.display()
+                    ))
+                })?;
+            let client = BotClient::new(secrets.bot_token.clone(), telegram::api_base())
+                .map_err(telegram_cli_error)?;
+            let rt = telegram_runtime();
+            let (bot_id, username) = rt.block_on(client.get_me()).map_err(telegram_cli_error)?;
+            let persisted = telegram::load_state(&data_dir).map_err(telegram_cli_error)?;
+            let (offset, alert_seq) = (persisted.offset, persisted.alert_seq);
+            println!("telegram: configured");
+            println!("  bot: @{username} (id {bot_id})");
+            println!("  owner chat id: {}", secrets.owner_chat_id);
+            println!("  poll offset: {offset}");
+            println!("  last-alert seq: {alert_seq}");
+            println!("  yaml telegram.enabled: {}", config.telegram().enabled);
+            Ok(exit::OK)
+        }
+        TelegramCommand::Test => {
+            let secrets = telegram::load_secrets(&data_dir)
+                .map_err(telegram_cli_error)?
+                .ok_or_else(|| {
+                    msg(format!(
+                        "telegram is not configured (no {}); run `hydra telegram setup` first",
+                        secrets_file.display()
+                    ))
+                })?;
+            let client = BotClient::new(secrets.bot_token, telegram::api_base())
+                .map_err(telegram_cli_error)?;
+            let rt = telegram_runtime();
+            rt.block_on(client.send_message(secrets.owner_chat_id, TELEGRAM_TEST_MESSAGE))
+                .map_err(telegram_cli_error)?;
+            println!(
+                "telegram test message sent to chat {}",
+                secrets.owner_chat_id
+            );
+            Ok(exit::OK)
+        }
+        TelegramCommand::Setup {
+            chat_id,
+            token_env,
+            force,
+        } => cmd_telegram_setup(
+            &config,
+            &data_dir,
+            &secrets_file,
+            *chat_id,
+            token_env.as_deref(),
+            *force,
+        ),
+    }
+}
+
+/// `hydra telegram setup` (§4.14): validate -> discover -> test ->
+/// write (create-new `0600`, or overwrite under `--force`). The
+/// test message precedes the write so an unreachable chat id fails
+/// closed with nothing persisted.
+fn cmd_telegram_setup(
+    config: &HydraConfig,
+    data_dir: &Path,
+    secrets_file: &Path,
+    chat_id: Option<i64>,
+    token_env: Option<&str>,
+    force: bool,
+) -> Result<u8, CliError> {
+    use hydra_server::telegram::{self, BotClient, TelegramState};
+    if secrets_file.exists() && !force {
+        return Err(msg(format!(
+            "{} already exists; refusing to overwrite (pass --force to replace it)",
+            secrets_file.display()
+        )));
+    }
+    // Token source: --token-env <VAR> > config token_env > prompt.
+    let token = match token_env {
+        Some(name) => std::env::var(name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| msg(format!("env var {name} is not set or empty")))?,
+        None => match std::env::var(&config.telegram().token_env) {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => prompt_secret_no_echo("Bot token (from @BotFather, hidden): ")?,
+        },
+    };
+    if token.trim().is_empty() {
+        return Err(msg("empty bot token; aborting (nothing written)"));
+    }
+    let client = BotClient::new(token.clone(), telegram::api_base()).map_err(telegram_cli_error)?;
+    let rt = telegram_runtime();
+    // Validate first: a bad token fails here, nothing written.
+    let (bot_id, username) = rt.block_on(client.get_me()).map_err(telegram_cli_error)?;
+    let owner_chat_id = match chat_id {
+        Some(id) => id,
+        None => discover_owner_chat(&rt, &client)?,
+    };
+    // Test message BEFORE the write: an unanswering chat id (bad id,
+    // bot blocked) fails closed, nothing persisted.
+    rt.block_on(client.send_message(owner_chat_id, TELEGRAM_TEST_MESSAGE))
+        .map_err(telegram_cli_error)?;
+    ensure_private_dir(data_dir)?;
+    let secrets = telegram::TelegramSecrets {
+        bot_token: token,
+        owner_chat_id,
+    };
+    let json = serde_json::to_string_pretty(&secrets)
+        .map_err(|e| msg(format!("failed to serialize telegram secrets: {e}")))?;
+    if force {
+        telegram::write_private(secrets_file, &json)
+            .map_err(|e| msg(format!("cannot write {}: {e}", secrets_file.display())))?;
+    } else {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(secrets_file) {
+            Ok(mut file) => {
+                file.write_all(json.as_bytes())?;
+                file.sync_all()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(msg(format!(
+                    "{} already exists; refusing to overwrite (pass --force to replace it)",
+                    secrets_file.display()
+                )));
+            }
+            Err(e) => return Err(msg(format!("cannot write {}: {e}", secrets_file.display()))),
+        }
+    }
+    // Fresh poll baseline: discovery may already have consumed the
+    // /start; the daemon resumes from offset 0 and dedupes by id.
+    // Written directly (not via `save_state`'s max-merge, which
+    // would keep the old offset): a new bot starts at 0. The alert
+    // cursor is preserved — it tracks the log tail, not the bot,
+    // and a re-setup must not re-alert history (§4.14).
+    let alert_seq = telegram::load_state(data_dir)
+        .map(|s| s.alert_seq)
+        .unwrap_or_default();
+    let _ = telegram::write_private(
+        &telegram::state_path(data_dir),
+        &serde_json::to_string(&TelegramState {
+            offset: 0,
+            alert_seq,
+        })
+        .unwrap_or_default(),
+    );
+    println!("telegram configured:");
+    println!("  bot: @{username} (id {bot_id})");
+    println!("  owner chat id: {owner_chat_id}");
+    println!(
+        "  wrote {} (0600, token never shown)",
+        secrets_file.display()
+    );
+    println!("Next: set `telegram: {{enabled: true}}` in hydra.yaml, then `hydra serve`.");
+    Ok(exit::OK)
+}
+
+/// Discover the owner chat id via `getUpdates`: poll (short timeout)
+/// for a private-chat message (normally `/start`) for up to 60 s
+/// (§4.14). The first private chat that messages the bot is the
+/// owner candidate; setup then proves reachability via the test
+/// `sendMessage` before anything is written.
+fn discover_owner_chat(
+    rt: &tokio::runtime::Runtime,
+    client: &hydra_server::telegram::BotClient,
+) -> Result<i64, CliError> {
+    eprintln!("Open your bot chat and send /start (waiting up to 60s)...");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut offset: i64 = 0;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(msg(
+                "timed out waiting for a /start message (nothing written); \
+                 retry, or pass --chat-id <id>",
+            ));
+        }
+        let (batch, max_id) = rt
+            .block_on(client.get_updates(offset, 5))
+            .map_err(telegram_cli_error)?;
+        if let Some(max_id) = max_id {
+            offset = max_id.saturating_add(1);
+        }
+        for update in &batch {
+            // Setup discovery listens for text messages only; button
+            // taps (callback queries) cannot identify the owner chat
+            // here and are skipped (Phase 8.2).
+            if let hydra_server::telegram::IncomingUpdate::Message(msg) = update {
+                if msg.chat_type == "private" && !msg.text.trim().is_empty() {
+                    return Ok(msg.chat_id);
+                }
+            }
+        }
+    }
+}
+
 /// Dispatch one parsed CLI invocation. Returns the process exit code
 /// as `u8`; errors are mapped to [`exit::ERROR`] by [`run`].
 pub fn dispatch(cli: &Cli) -> Result<u8, CliError> {
@@ -1325,6 +1648,7 @@ pub fn dispatch(cli: &Cli) -> Result<u8, CliError> {
             }
         }
         Command::Kill { worker, mode } => cmd_kill(&resolve_config_path(cli), worker, mode),
+        Command::Telegram { action } => cmd_telegram(&resolve_config_path(cli), action),
     }
 }
 

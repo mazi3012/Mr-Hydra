@@ -34,6 +34,17 @@ thiserror = "2.0"
 # `reject` POST to it over a plain TCP HTTP/1.1 request (no HTTP
 # client dependency — the daemon is loopback plaintext by default).
 tokio = { version = "1", features = ["full"] }
+# Phase 8.1 smoke fix (§4.14): `hydra serve` must install a tracing
+# subscriber or every daemon warn!/info! line (insecure-listen §4.11,
+# telegram polling-enabled/disabled §4.14, approval sweep) is silently
+# dropped. 0.3.23 is in the local cargo cache; default features
+# (fmt+ansi+smallvec+tracing-log+std) — no env-filter, fixed INFO level.
+tracing-subscriber = { version = "=0.3.23", features = ["fmt"] }
+# Phase 8.1 (§4.14): turn off terminal echo while prompting for the
+# Telegram bot token. `libc 0.2.191` is already in Cargo.lock
+# (transitive via rusqlite/libc chain — verified there), so this adds
+# no new crate version.
+libc = { version = "0.2", features = ["extra_traits"] }
 
 [dev-dependencies]
 serde_json = "1.0"

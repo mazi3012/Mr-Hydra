@@ -23,7 +23,11 @@ pub mod testfile;
 pub mod workflow;
 
 pub use agt::{agt_context, AgtAdapter, AgtError, AgtPolicyError, AgtVerdict};
-pub use config::{ConfigError, Connector, HydraConfig, RegisteredAction};
+pub use config::{
+    ConfigError, Connector, HydraConfig, RegisteredAction, TelegramConfig,
+    DEFAULT_TELEGRAM_POLL_TIMEOUT_SECS, DEFAULT_TELEGRAM_TOKEN_ENV, TELEGRAM_POLL_TIMEOUT_MAX,
+    TELEGRAM_POLL_TIMEOUT_MIN,
+};
 pub use rules::{rule_set_hash, Cap, Condition, Op, Rule, RuleEvaluation, RulesError, Ruleset};
 pub use testfile::{
     load_test_file, parse_test_file, run_test_file, CaseOutcome, TestCase, TestFileError,
