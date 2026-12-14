@@ -208,11 +208,24 @@ impl Executor {
     /// wrong state, missing/unparseable payload, stale attempt (T17),
     /// or store faults all abort before any side effect or result
     /// commit beyond what replay already accepted.
-    #[allow(clippy::too_many_lines)]
     pub async fn execute_run(
         &mut self,
         store: &mut EventStore,
         run_id: &str,
+    ) -> Result<Outcome, ExecutionError> {
+        self.execute_run_with_step_id(store, run_id, None).await
+    }
+
+    /// [`execute_run`](Self::execute_run) with an explicit workflow
+    /// step id for the §4.9 idempotency key (Phase 7 `execute` steps):
+    /// `idempotency_key = SHA-256(run_id + ":" + step_id)`. `None`
+    /// auto-detects the step id from prior events (direct actions).
+    #[allow(clippy::too_many_lines)]
+    pub async fn execute_run_with_step_id(
+        &mut self,
+        store: &mut EventStore,
+        run_id: &str,
+        step_id_override: Option<&str>,
     ) -> Result<Outcome, ExecutionError> {
         // -- Load run + prior events ----------------------------------
         let (attempt0, run_state) = {
@@ -336,7 +349,9 @@ impl Executor {
         }
 
         // -- Step 2: commit intent -------------------------------------
-        let step_id: Option<String> = find_step_id(&events, run_id);
+        let step_id: Option<String> = step_id_override
+            .map(str::to_owned)
+            .or_else(|| find_step_id(&events, run_id));
         let key = idempotency_key(run_id, step_id.as_deref());
         let attempt = self
             .next_attempt

@@ -228,6 +228,10 @@ connectors:
   ledger:
     kind: mock
     idempotent: true
+  llm:
+    kind: llm
+    adapter: mock
+    idempotent: true
 
 context:
   approved_vendors: [Acme, Globex]
@@ -1223,7 +1227,62 @@ fn cmd_kill(config_path: &Path, worker: &str, mode: &str) -> Result<u8, CliError
     )))
 }
 
+/// `hydra run <workflow.yaml>` (§4.12, Phase 7): validate the
+/// workflow locally (§4.13 parse + path confinement, fail closed
+/// before any daemon contact), then POST `{workflow_path}` to the
+/// daemon (`POST /v1/workflows`, admin token). Prints the run id +
+/// status; exit 0 on `succeeded`, 3 on `awaiting_approval` (mirrors
+/// `check` needs-approval), 1 on `aborted`, 2 on transport/parse.
+fn cmd_run(config_path: &Path, workflow_path: &Path) -> Result<u8, CliError> {
+    // Validate before daemon contact (parse + confinement, §4.13).
+    hydra_policy::load_workflow_file(workflow_path)
+        .map_err(|e| msg(format!("workflow invalid: {e}")))?;
+    let config = HydraConfig::load_from_file(config_path)?;
+    let token = admin_token(config.data_dir())?;
+    let addr = config.listen();
+    let canonical = workflow_path.canonicalize().map_err(|e| {
+        msg(format!(
+            "cannot resolve workflow path {}: {e}",
+            workflow_path.display()
+        ))
+    })?;
+    let body = serde_json::json!({"workflow_path": canonical.display().to_string()});
+    let (status, resp_body) = http_post_json(addr, "/v1/workflows", &token, &body)?;
+    if !(200..300).contains(&status) {
+        return Err(msg(format!(
+            "workflow submission refused by daemon (HTTP {status}): {resp_body}"
+        )));
+    }
+    let resp: serde_json::Value = serde_json::from_str(&resp_body)
+        .map_err(|e| msg(format!("malformed workflow response: {e}")))?;
+    let run_id = resp
+        .get("run_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("?");
+    let st = resp
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    println!("workflow run {run_id}: {st}");
+    if let Some(sub) = resp.get("sub_run_id").and_then(serde_json::Value::as_str) {
+        println!("sub-run: {sub}");
+    }
+    if let Some(h) = resp.get("action_hash").and_then(serde_json::Value::as_str) {
+        println!("action_hash: {h}");
+    }
+    if let Some(d) = resp.get("detail").and_then(serde_json::Value::as_str) {
+        eprintln!("detail: {d}");
+    }
+    Ok(match st {
+        "succeeded" => exit::OK,
+        "awaiting_approval" => exit::NEEDS_APPROVAL,
+        "aborted" => exit::DENY,
+        _ => exit::ERROR,
+    })
+}
+
 /// Fail-closed stub for commands owned by later phases (PRD §0).
+#[allow(dead_code)]
 fn unimplemented(command: &str, phase: &str) -> CliError {
     msg(format!(
         "`hydra {command}` is not implemented yet (lands in {phase}, PRD §5); \
@@ -1255,7 +1314,7 @@ pub fn dispatch(cli: &Cli) -> Result<u8, CliError> {
             outcome,
             note,
         } => cmd_resolve(&resolve_config_path(cli), run_id, outcome, note),
-        Command::Run { .. } => Err(unimplemented("run", "Phase 7")),
+        Command::Run { workflow } => cmd_run(&resolve_config_path(cli), workflow),
         Command::Log { follow, db, action } => {
             let stack = load_stack(&resolve_config_path(cli))?;
             match action {

@@ -1,6 +1,7 @@
 //! `hydra-runtime` — intent -> execute -> result protocol, in-process
 //! connectors (`mock`, `http_webhook`), crash recovery, `spawn_guard`
-//! supervision (Phase 6), and (later phases) workflows.
+//! supervision (Phase 6), static YAML workflows + LLM adapters
+//! (`mock`, OpenAI-compatible) and checkpointed runner (Phase 7, §4.13).
 //!
 //! Phase 5 implements the Connector trait and the safe execution
 //! protocol (PRD §4.9–§4.12, §5.1–§5.4). Phase 6.1 adds `spawn_guard`
@@ -10,19 +11,28 @@
 pub mod connector;
 pub mod executor;
 pub mod http_webhook;
+pub mod llm;
 pub mod mock;
 pub mod spawn_guard;
 pub mod supervision;
+pub mod workflow_runner;
 
 pub use connector::{build_connector, Connector, ConnectorError, Outcome};
 pub use executor::{idempotency_key, ExecuteConfig, ExecutionError, Executor};
 pub use http_webhook::HttpWebhookConnector;
+pub use llm::{
+    build_llm_adapter, LlmAdapter, LlmError, LlmOutput, MockLlmAdapter, OpenAiCompatibleAdapter,
+};
 pub use mock::MockConnector;
 pub use spawn_guard::{guarded, run_guarded, spawn_guard, GuardError};
 pub use supervision::{
     record_worker_failure, run_supervised, run_supervised_with_retry, BackoffPolicy,
     FailureDisposition, FailureTracker, SupervisedOutcome, WorkerFailure, WorkerResult,
     FAILURE_WINDOW_SECS, MAX_FAILURES_IN_WINDOW,
+};
+pub use workflow_runner::{
+    parse_workflow_document, workflow_runner_for_file, WorkflowOutcome, WorkflowRunError,
+    WorkflowRunner,
 };
 
 // Re-export for convenience of downstream crates

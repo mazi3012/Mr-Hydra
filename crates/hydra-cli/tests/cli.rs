@@ -428,19 +428,19 @@ fn test_missing_file_exits_2() {
 fn later_phase_commands_fail_closed_exit_2() {
     let dir = scratch_dir("stubs");
     init_ok(&dir);
-    // `resolve` landed in Phase 5 and `kill` in Phase 6 (no longer
-    // stubs); `run` (Phase 7) remains the fail-closed stub.
+    // `resolve`, `kill`, and `run` are all real now (Phases 5/6/7):
+    // `run` with a missing workflow file must fail closed (exit 2)
+    // at local validation, never a silent no-op.
     {
-        let (args, phase) = (vec!["run", "workflow.yaml"], "Phase 7");
-        let out = run_hydra(&dir, &args);
+        let out = run_hydra(&dir, &["run", "workflow.yaml"]);
         assert_eq!(
             out.code, 2,
-            "{args:?} must fail closed: stdout={} stderr={}",
+            "run with missing workflow must fail closed: stdout={} stderr={}",
             out.stdout, out.stderr
         );
         assert!(
-            out.stderr.contains(phase),
-            "{args:?} stderr must name {phase}: {}",
+            !out.stderr.contains("not implemented"),
+            "run must no longer be a stub: {}",
             out.stderr
         );
     }

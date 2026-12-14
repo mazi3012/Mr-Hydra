@@ -540,6 +540,7 @@ fn check_mirrors(
             mirror(kind, rule_set_hash, data, "rule_set_hash")
         }
         "action_received" => mirror(kind, payload_hash, data, "payload_hash"),
+        "workflow_step_recorded" => mirror(kind, payload_hash, data, "output_hash"),
         "approval_granted" | "intent_recorded" => mirror(kind, action_hash, data, "action_hash"),
         _ => Ok(()),
     }
