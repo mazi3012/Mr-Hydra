@@ -67,6 +67,13 @@ struct RawConfig {
     connectors: BTreeMap<String, serde_yaml::Value>,
     #[serde(default)]
     context: BTreeMap<String, Vec<String>>,
+    /// Phase 8.1 (§4.14): optional non-secret Telegram control-plane
+    /// block. Kept as a raw `Value` so [`Self::validate`] can reject
+    /// unknown keys with the same strictness as every other block
+    /// (the bot token itself never lives in YAML — see
+    /// [`TelegramConfig`]).
+    #[serde(default)]
+    telegram: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +184,86 @@ pub struct RegisteredAction {
     pub schema: ActionSchema,
 }
 
+/// Default env var naming the Telegram bot token (§4.14 `token_env`).
+pub const DEFAULT_TELEGRAM_TOKEN_ENV: &str = "HYDRA_TELEGRAM_BOT_TOKEN";
+
+/// Default `getUpdates` long-poll timeout, seconds (§4.14).
+pub const DEFAULT_TELEGRAM_POLL_TIMEOUT_SECS: u64 = 30;
+
+/// Inclusive bounds for `telegram.poll_timeout_secs` (§4.14): a
+/// zero/negative timeout would busy-spin the poller, and values above
+/// the Bot API's practical long-poll window risk proxy timeouts.
+pub const TELEGRAM_POLL_TIMEOUT_MIN: u64 = 1;
+pub const TELEGRAM_POLL_TIMEOUT_MAX: u64 = 60;
+
+/// Validated non-secret Telegram control-plane settings (§4.14,
+/// Phase 8.1). The `hydra.yaml` `telegram:` block carries only these
+/// fields — never the bot token, which lives in
+/// `<data_dir>/telegram.json` (0600) or the env var named by
+/// `token_env`. Absent block = disabled ([`Self::default`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramConfig {
+    /// Master switch (default `false`).
+    pub enabled: bool,
+    /// Name of the env var holding the bot token when no
+    /// `telegram.json` exists (default `HYDRA_TELEGRAM_BOT_TOKEN`).
+    pub token_env: String,
+    /// `getUpdates` long-poll timeout in seconds (default 30,
+    /// validated `1..=60`).
+    pub poll_timeout_secs: u64,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            token_env: DEFAULT_TELEGRAM_TOKEN_ENV.to_owned(),
+            poll_timeout_secs: DEFAULT_TELEGRAM_POLL_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// Validate the optional `telegram:` block (§4.14). Strict like every
+/// other block: unknown keys are a hard startup error, `token_env`
+/// must be a valid env var name, and `poll_timeout_secs` must be in
+/// `1..=60`. An absent block yields [`TelegramConfig::default`]
+/// (disabled). A present-but-empty block is valid (all defaults).
+fn validate_telegram(block: Option<&serde_yaml::Value>) -> Result<TelegramConfig, ConfigError> {
+    let Some(block) = block else {
+        return Ok(TelegramConfig::default());
+    };
+    let where_ = "telegram";
+    let serde_yaml::Value::Mapping(map) = block else {
+        return Err(invalid(where_, "telegram block must be a mapping"));
+    };
+    reject_unknown_keys(where_, map, &["enabled", "token_env", "poll_timeout_secs"])?;
+    let enabled = expect_bool(where_, map, "enabled", false)?.unwrap_or(false);
+    let token_env = match expect_string(where_, map, "token_env", false)? {
+        Some(raw) => validate_env_name(where_, "token_env", &raw)?,
+        None => DEFAULT_TELEGRAM_TOKEN_ENV.to_owned(),
+    };
+    let poll_timeout_secs = expect_u64(
+        where_,
+        map,
+        "poll_timeout_secs",
+        DEFAULT_TELEGRAM_POLL_TIMEOUT_SECS,
+    )?;
+    if !(TELEGRAM_POLL_TIMEOUT_MIN..=TELEGRAM_POLL_TIMEOUT_MAX).contains(&poll_timeout_secs) {
+        return Err(invalid(
+            where_,
+            format!(
+                "poll_timeout_secs must be between {TELEGRAM_POLL_TIMEOUT_MIN} and \
+                 {TELEGRAM_POLL_TIMEOUT_MAX}, got {poll_timeout_secs}"
+            ),
+        ));
+    }
+    Ok(TelegramConfig {
+        enabled,
+        token_env,
+        poll_timeout_secs,
+    })
+}
+
 /// Fully validated `hydra.yaml` (§4.2), ready for startup.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HydraConfig {
@@ -189,6 +276,8 @@ pub struct HydraConfig {
     actions: BTreeMap<String, RegisteredAction>,
     connectors: BTreeMap<String, Connector>,
     context: BTreeMap<String, Vec<String>>,
+    /// Validated `telegram:` block (§4.14; defaults when absent).
+    telegram: TelegramConfig,
     /// Exact source bytes; hashed into `rule_set_hash` (Phase 2.3).
     raw_yaml: String,
 }
@@ -291,6 +380,7 @@ impl HydraConfig {
             actions,
             connectors,
             context: raw.context,
+            telegram: validate_telegram(raw.telegram.as_ref())?,
             raw_yaml: raw_yaml.to_owned(),
         })
     }
@@ -335,6 +425,12 @@ impl HydraConfig {
     #[must_use]
     pub fn context(&self) -> &BTreeMap<String, Vec<String>> {
         &self.context
+    }
+
+    /// Telegram control-plane settings (§4.14; disabled by default).
+    #[must_use]
+    pub fn telegram(&self) -> &TelegramConfig {
+        &self.telegram
     }
 
     /// One context list by name (e.g. `"approved_vendors"`).

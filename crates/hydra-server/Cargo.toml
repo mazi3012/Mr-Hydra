@@ -25,6 +25,11 @@ rand = "0.8"
 tower-http = { version = "0.5", features = ["trace"] }
 tracing = "0.1"
 thiserror = "1"
+# Phase 8.1 (§4.14): Telegram Bot API client (outbound getUpdates
+# long-poll only). Identical pin/features to hydra-runtime (already in
+# Cargo.lock, verified there): rustls + native roots, JSON, no
+# native-tls/openssl in the static binary (§3.2/G5).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 
 [dev-dependencies]
 # Phase 4 integration tests (T09-T13) drive the real router over TCP.
