@@ -24,3 +24,13 @@ serde_json = "1.0"
 
 [dev-dependencies]
 serde_json = "1.0"
+# Phase 9.1 (PRD §5 Phase 9, G2): criterion benchmarks proving policy
+# evaluation p99 < 5 ms / max < 50 ms. Dev-only: never linked into the
+# `hydra` binary. Pinned to 0.7.0 — the newest release whose
+# rust-version (1.80, verified via `cargo info`) fits the workspace
+# MSRV 1.81; 0.8.x requires Rust 1.86 and would break the MSRV build.
+criterion = { version = "=0.7.0", features = [] }
+
+[[bench]]
+name = "evaluation"
+harness = false
