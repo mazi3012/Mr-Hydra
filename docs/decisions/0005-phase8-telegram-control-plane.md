@@ -1,6 +1,6 @@
 # 0005: Phase 8 re-scoped — Telegram operator control plane replaces the embedded dashboard in v1
 
-- **Status:** Accepted (owner-approved 2026-12-14). Docs-only amendment: `HYDRA_PRD.md` §1.2/§3.1/§4.1/§4.8/§4.11/§4.12 + new §4.14, §5 Phase 8 split (8.1/8.2/8.3), §6 T25–T27, and this record. **No Phase 8 code is implemented by this decision.** Related: decision `0002` decision 2 (v1 scope), PRD §5 Phase 8 (was: Dashboard), §6 (was: T23), PR #25 (Phase 7 merged, `main` @ `958aefb`).
+- **Status:** Accepted (owner-approved 2026-12-14). Docs-only amendment: `HYDRA_PRD.md` §1.2/§3.1/§4.1/§4.8/§4.11/§4.12 + new §4.14, §5 Phase 8 split (8.1/8.2/8.3), §6 T25–T27, and this record. **No Phase 8 code is implemented by this decision** (Phase 8 was subsequently implemented, 8.1–8.3, and merged via PR #26). Related: decision `0002` decision 2 (v1 scope), PRD §5 Phase 8 (was: Dashboard), §6 (was: T23), PR #25 (Phase 7 merged, `main` @ `958aefb`).
 
 ## Context
 
@@ -26,7 +26,7 @@ The original Phase 8 was an embedded read-only dashboard (`ui/index.html` via `i
 ## Consequences and follow-up
 
 - PRD: Key-decisions header, §1.2, §3.1, §4.8 redaction note, §4.11 (adds the `GET /v1/runs` 8.1 seam row), §4.12 (`hydra telegram` commands), new §4.14, §5 Phase 8 rewrite (8.1/8.2/8.3 + exit gate T25–T27), §6 (T23 deferred, T25–T27 added; heading T01–T27), Part 2 v2 row (dashboard post-v1). `docs/decisions/0002` decision 2 is **superseded in part** by this record (its "Phase 8 embedded dashboard" clause); 0002 is left intact as history per `docs/agent-context.md`.
-- **Implementation is not started.** Phase 8 build needs separate owner approval ("approve 8.1"), then follows the micro-step workflow (8.1 → pause → 8.2 → pause → 8.3), each ending with `cargo test --all-features`, clippy `-D warnings`, `cargo fmt --check`, README update, and a report (§0/§7). New dependency verification (`reqwest` features for the Bot API client) happens at 8.1 against the pinned `Cargo.lock` (already present transitively); no dependency is added by this doc change.
+- **Implementation:** not started at decision time — the Phase 8 build needed separate owner approval ("approve 8.1"), then followed the micro-step workflow (8.1 → pause → 8.2 → pause → 8.3), each ending with `cargo test --all-features`, clippy `-D warnings`, `cargo fmt --check`, README update, and a report (§0/§7). Phase 8 (8.1–8.3) is now implemented and merged via PR #26. New dependency verification (`reqwest` features for the Bot API client) happens at 8.1 against the pinned `Cargo.lock` (already present transitively); no dependency is added by this doc change.
 - Known seams the implementation must respect (verified 2026-12-14): approval/resolve handlers in `crates/hydra-server/src/lib.rs` hardcode `approver = "admin"` today, so 8.2 must thread `telegram:<chat_id>` through the same §4.11 path (no new event kind); there is no runs-list endpoint yet (8.1 adds `GET /v1/runs`); `hydra.yaml` is strict (`deny_unknown_fields`), so the §4.14 `telegram:` block needs loader support in `hydra-policy` at 8.1.
 - If a future change reinstates the dashboard in v1 or widens Telegram beyond status/alerts/approve/reject/resolve, supersede this record with a new `docs/decisions/NNNN-*.md` and amend `HYDRA_PRD.md` per `docs/agent-context.md`.
 
