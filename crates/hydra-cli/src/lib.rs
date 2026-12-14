@@ -34,6 +34,10 @@ use serde::Deserialize;
 use serde::Serialize;
 use thiserror::Error;
 
+/// Terminal-only startup banner for `init`/`serve` (owner-approved
+/// branding; silent when piped or colour-suppressed).
+pub mod banner;
+
 /// Process exit codes for the `hydra` binary (§4.12).
 pub mod exit {
     /// Success / allow.
@@ -78,7 +82,14 @@ fn msg(message: impl Into<String>) -> CliError {
 
 /// The `hydra` CLI (PRD §4.12).
 #[derive(Debug, Parser)]
-#[command(name = "hydra", version, about = "Mr Hydra policy firewall CLI")]
+#[command(
+    name = "hydra",
+    version,
+    about = "Mr Hydra policy firewall CLI",
+    long_about = "Mr Hydra policy firewall CLI\n\nAgent Constitution Active — constitution rules guide it: fail-closed, \
+                  approval-gated, signed audit. Run `hydra <COMMAND> --help` to inspect flags \
+                  for a specific command."
+)]
 pub struct Cli {
     /// Path to `hydra.yaml` (default: `./hydra.yaml`).
     #[arg(long, value_name = "PATH", global = true)]
@@ -432,6 +443,11 @@ fn resolve_config_path(cli: &Cli) -> PathBuf {
 /// (loads + `rule_set_hash`) before success is reported; secrets are
 /// never printed.
 fn cmd_init(dir: Option<PathBuf>, config_flag: Option<PathBuf>) -> Result<u8, CliError> {
+    // Terminal-only startup banner (stderr; silent + instant when
+    // piped/no-colour). Created before validation so nothing is
+    // printed in a terminal for an invocation refused up front:
+    // ticks appear only after their step truly passes (see below).
+    let mut banner = banner::StartupBanner::begin(std::io::stderr());
     let root = dir.unwrap_or_else(|| PathBuf::from("."));
     if config_flag.is_some() {
         return Err(msg("--config selects an existing config for check/test; \
@@ -534,6 +550,12 @@ fn cmd_init(dir: Option<PathBuf>, config_flag: Option<PathBuf>) -> Result<u8, Cl
         ))
     })?;
     let hash = rule_set_hash(&stack.config, &stack.agt, &stack.rules)?;
+    // Self-validation truly passed: policies load and the generated
+    // signing keypair is on disk, so the first two ticks are earned.
+    banner.show_policies_loaded();
+    banner.show_signed_log_ready();
+    banner.show_agent_constitution_active();
+    banner.finish();
 
     println!("Initialized Hydra in {}", root.display());
     if created.is_empty() {
@@ -1063,6 +1085,10 @@ fn cmd_test(stack: &PolicyStack, tests_path: &Path) -> Result<u8, CliError> {
 /// config paths resolve against the current directory, as for every
 /// other command.
 fn cmd_serve(config_path: &Path, chaos: bool, allow_insecure_listen: bool) -> Result<u8, CliError> {
+    // Terminal-only startup banner (stderr; silent + instant when
+    // piped/no-colour). Ticks are earned below as bootstrap on the
+    // decision/storage path truly succeeds — never faked.
+    let mut banner = banner::StartupBanner::begin(std::io::stderr());
     // Install the daemon's tracing subscriber (Phase 8.1 smoke fix,
     // §4.14): without it every `warn!`/`info!` in hydra-server (the
     // §4.11 non-loopback warning, the approval sweep, and the loud
@@ -1079,6 +1105,12 @@ fn cmd_serve(config_path: &Path, chaos: bool, allow_insecure_listen: bool) -> Re
     let addr = config.listen();
     let state = hydra_server::bootstrap(config, chaos)
         .map_err(|e| msg(format!("daemon startup failed: {e}")))?;
+    // Bootstrap (config + AGT + rules load, signing key/tokens,
+    // event store open, crash recovery) truly passed.
+    banner.show_policies_loaded();
+    banner.show_signed_log_ready();
+    banner.show_agent_constitution_active();
+    banner.finish();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

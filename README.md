@@ -230,6 +230,16 @@ Proven by 6 new tests in `crates/hydra-server/tests/telegram.rs` (fail-closed cl
 
 Fail-closed invariants (all phases): outbound polling only; only the allowlisted owner chat id is obeyed; the daemon acts with its own stored admin token (chat never carries a token); the signed audit log remains the source of truth; no workflow starts, action submits, `hydra kill`, or config edits from chat.
 
+## Terminal startup banner (pre-Phase-9 branding)
+
+`hydra init` and `hydra serve` open with a compact terminal banner on **stderr** (`crates/hydra-cli/src/banner.rs`, no new dependencies): the solid-block MR HYDRA logo in Rust Orange, `Mr-Hydra <version>`, the tagline, then three status ticks — `✓ Policies loaded`, `✓ Signed log ready`, `✓ Agent Constitution Active` — and a footer (`Run \`hydra --help\` to inspect flags for a specific command`). The same constitution-rules line appears in `hydra --help` (`long_about`).
+
+- **Real terminal only:** when stderr is not a TTY, `NO_COLOR` is set, or `TERM=dumb`, the banner prints nothing and adds zero delay — scripts/pipes/tests stay instant and byte-identical, and `hydra check` JSON is never touched (the banner is never called by `check` or any other command).
+- **Smooth 1.80 s boot sequence:** ticks reveal on a 600 ms schedule padded from banner start. Padding only ever delays an already-earned tick — each tick is shown only after its startup step truly passes (init: self-validated policy stack + written signing keypair; serve: daemon bootstrap incl. store open and crash recovery), and startup slower than 1.80 s is never extended.
+- **Fail-safe:** banner write failures are ignored; branding can never fail the command it announces.
+
+Proven by 5 unit tests in `banner.rs` (exact logo/wording/layout, orange rendering parity with `full_text()`, ~1.80 s pacing, disabled = silent + instant) and 2 binary tests in `crates/hydra-cli/tests/cli.rs` (piped `init`/`check` emit no banner and no wait; `--help` carries the constitution line).
+
 ## License
 
 FSL-1.1-ALv2 (Functional Source License 1.1, Apache-2.0 future license) — see [`LICENSE`](LICENSE), which also carries the Microsoft AGT (`agentmesh`, MIT) attribution.
