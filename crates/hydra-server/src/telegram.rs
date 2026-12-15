@@ -60,7 +60,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tracing::{info, warn};
 
-use crate::{apply_approval, apply_resolve, DaemonState};
+use crate::{apply_approval, apply_resolve, run_facts_all, DaemonState};
 
 /// Env var that overrides the Bot API base URL (diagnostic/test seam).
 pub const API_BASE_ENV: &str = "HYDRA_TELEGRAM_API_BASE";
@@ -944,13 +944,17 @@ fn render_pending(store: &EventStore, nonces: &NonceRegistry) -> Action {
         }
     };
     let state = store.state();
+    let facts = run_facts_all(&events);
     let mut rows: Vec<(String, String)> = Vec::new();
     for (run_id, rec) in &state.runs {
         if rec.state != RunState::PendingApproval {
             continue;
         }
-        let (_, _, hash) = run_facts(&events, run_id);
-        rows.push((run_id.clone(), hash.unwrap_or_default()));
+        let hash = facts
+            .get(run_id)
+            .and_then(|f| f.2.clone())
+            .unwrap_or_default();
+        rows.push((run_id.clone(), hash));
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     if rows.is_empty() {
@@ -1083,9 +1087,11 @@ fn render_runs(store: &EventStore) -> String {
         Err(_) => return "Runs unavailable (store read failed).".to_owned(),
     };
     let state = store.state();
+    let facts = run_facts_all(&events);
     let mut rows: Vec<(u8, String, String, String, String)> = Vec::new();
     for (run_id, rec) in &state.runs {
-        let (created_at, updated_at, hash) = run_facts(&events, run_id);
+        let empty = (None, None, None);
+        let (created_at, updated_at, hash) = facts.get(run_id).unwrap_or(&empty);
         let rank = if rec.state == RunState::PendingApproval {
             0
         } else {
@@ -1100,9 +1106,10 @@ fn render_runs(store: &EventStore) -> String {
                 "{} (attempt {}, hash {}, {})",
                 sanitize(run_id, 64),
                 rec.attempt,
-                hash.and_then(|h| h.get(..8).map(str::to_owned))
+                hash.as_deref()
+                    .and_then(|h| h.get(..8).map(str::to_owned))
                     .unwrap_or_else(|| "-".to_owned()),
-                created_at.unwrap_or_else(|| "-".to_owned()),
+                created_at.clone().unwrap_or_else(|| "-".to_owned()),
             ),
         ));
     }
@@ -1133,7 +1140,8 @@ fn render_run(store: &EventStore, run_id: &str) -> String {
         Ok(events) => events,
         Err(_) => return "Run details unavailable (store read failed).".to_owned(),
     };
-    let (_, _, hash) = run_facts(&events, &run_id);
+    let facts = run_facts_all(&events);
+    let hash = facts.get(&run_id).and_then(|f| f.2.as_deref());
     let hash_text = hash
         .and_then(|h| h.get(..12).map(str::to_owned))
         .unwrap_or_else(|| "-".to_owned());
@@ -1295,33 +1303,6 @@ pub async fn execute_effect(
 
 fn hash_prefix(hash: &str) -> String {
     hash.get(..12).unwrap_or(hash).to_owned()
-}
-
-/// First/last timestamps + decision `action_hash` for one run
-/// (telegram-local twin of the server's `run_event_facts` scan).
-fn run_facts(
-    events: &[hydra_store::StoredEvent],
-    run_id: &str,
-) -> (Option<String>, Option<String>, Option<String>) {
-    let mut created_at: Option<String> = None;
-    let mut updated_at: Option<String> = None;
-    let mut action_hash: Option<String> = None;
-    for ev in events {
-        let Ok(body) = hydra_store::parse_event_body(&ev.body) else {
-            continue;
-        };
-        if body.run_id.as_deref() != Some(run_id) {
-            continue;
-        }
-        if created_at.is_none() {
-            created_at = Some(body.ts.clone());
-        }
-        updated_at = Some(body.ts.clone());
-        if body.kind == "decision_recorded" && action_hash.is_none() {
-            action_hash = body.action_hash.clone();
-        }
-    }
-    (created_at, updated_at, action_hash)
 }
 
 /// Spawn configuration for the poll loop, derived once at daemon
