@@ -244,16 +244,13 @@ fn reject_step_fields(where_: &str, step: &RawStep, allowed: &[&str]) -> Result<
 fn confine_path(workflow_dir: &Path, rel: &str, where_: &str) -> Result<PathBuf, WorkflowError> {
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() {
-        return Err(invalid(
-            where_,
-            format!("path {rel:?} must be relative (path confinement, §4.13)"),
-        ));
+        return Err(invalid(where_, format!("path {rel:?} must be relative")));
     }
     for component in rel_path.components() {
         if matches!(component, std::path::Component::ParentDir) {
             return Err(invalid(
                 where_,
-                format!("path {rel:?} contains '..' traversal (path confinement, §4.13)"),
+                format!("path {rel:?} contains '..' traversal"),
             ));
         }
     }
@@ -273,7 +270,7 @@ fn confine_path(workflow_dir: &Path, rel: &str, where_: &str) -> Result<PathBuf,
     if !canonical.starts_with(&base) {
         return Err(invalid(
             where_,
-            format!("path {rel:?} resolves outside the workflow directory subtree (§4.13)"),
+            format!("path {rel:?} resolves outside the workflow directory"),
         ));
     }
     Ok(canonical)
@@ -312,7 +309,7 @@ fn validate_step(
             let prompt = raw
                 .prompt_file
                 .as_deref()
-                .ok_or_else(|| invalid(&where_, "llm step requires prompt_file (§4.13)"))?;
+                .ok_or_else(|| invalid(&where_, "llm step requires prompt_file"))?;
             let prompt_path = confine_path(workflow_dir, prompt, &where_)?;
             let input_path = match &raw.input_file {
                 Some(input) => Some(confine_path(workflow_dir, input, &where_)?),
@@ -326,9 +323,10 @@ fn validate_step(
         }
         "propose_action" => {
             reject_step_fields(&where_, &raw, &["action_type", "from"])?;
-            let action_type = raw.action_type.as_deref().ok_or_else(|| {
-                invalid(&where_, "propose_action step requires action_type (§4.13)")
-            })?;
+            let action_type = raw
+                .action_type
+                .as_deref()
+                .ok_or_else(|| invalid(&where_, "propose_action step requires action_type"))?;
             if action_type.trim().is_empty() {
                 return Err(invalid(&where_, "action_type must not be empty"));
             }
@@ -421,10 +419,7 @@ pub fn parse_workflow(raw: &str, workflow_dir: &Path) -> Result<WorkflowDefiniti
         if matches!(step.kind, WorkflowStepKind::Execute { .. }) {
             execute_count += 1;
             if execute_count > 1 {
-                return Err(invalid(
-                    "steps",
-                    "at most one execute step is allowed in v1 (PRD §1.2)",
-                ));
+                return Err(invalid("steps", "at most one execute step is allowed"));
             }
         }
         earlier.insert(step.id.clone());

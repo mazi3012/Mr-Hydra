@@ -22,7 +22,7 @@ pub enum StoreError {
     /// single-writer discipline). The second opener must fail, never
     /// queue silently.
     #[error(
-        "store at {path} is already locked by another writer (single-writer discipline, §4.8)"
+        "store at {path} is already in use by another process; only one writer may open it at a time"
     )]
     Locked { path: PathBuf },
     /// The `head_path` checkpoint file does not exist.

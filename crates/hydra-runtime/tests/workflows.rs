@@ -349,7 +349,7 @@ fn path_confinement_rejects_traversal_and_absolute() {
         );
         let err = parse_workflow_document(&wf, &dir).expect_err("must reject");
         assert!(
-            err.to_string().contains("confinement")
+            err.to_string().contains("workflow directory")
                 || err.to_string().contains("traversal")
                 || err.to_string().contains("relative"),
             "{bad}: {err}"

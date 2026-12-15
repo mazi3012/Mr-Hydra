@@ -488,18 +488,18 @@ fn check_head_against_tail(
     };
     if events.is_empty() {
         return Err(message(format!(
-            "refusing to open store: head checkpoint names seq {} but the log is empty (fail closed, PRD §4.8)",
+            "refusing to open store: head checkpoint names seq {} but the log is empty",
             head.seq
         )));
     }
     match events.iter().find(|e| e.seq == head.seq) {
         Some(event) if event.hash == head.hash => Ok(()),
         Some(event) => Err(message(format!(
-            "refusing to open store: head checkpoint (seq {}, hash {}) does not match stored event at seq {} (hash {}) — log diverged or was tampered (fail closed, PRD §4.8)",
+            "refusing to open store: head checkpoint (seq {}, hash {}) does not match stored event at seq {} (hash {}) — log diverged or was tampered",
             head.seq, head.hash, event.seq, event.hash
         ))),
         None => Err(message(format!(
-            "refusing to open store: head checkpoint names seq {} but the log tail is seq {} — tail truncated or checkpoint forged (fail closed, PRD §4.8)",
+            "refusing to open store: head checkpoint names seq {} but the log tail is seq {} — tail truncated or checkpoint forged",
             head.seq,
             events.last().map_or(0, |e| e.seq)
         ))),
@@ -747,9 +747,7 @@ impl EventStore {
         input: DecisionAppend,
     ) -> Result<Vec<StoredEvent>, StoreError> {
         if input.decision == "needs_approval" && input.expires_at.is_none() {
-            return Err(message(
-                "needs_approval decisions require expires_at (approval_requested event, §4.9)",
-            ));
+            return Err(message("needs_approval decisions require expires_at"));
         }
         let now = time_util::now();
         let now_text = time_util::format_rfc3339(now);
