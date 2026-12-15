@@ -17,7 +17,7 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      # PRD section 0/7 phase gates — keep in sync with local commands.
+      # Quality gates — keep in sync with CONTRIBUTING.md.
       - name: cargo fmt --check
         run: cargo fmt --check
 
@@ -27,14 +27,14 @@ jobs:
       - name: cargo test
         run: cargo test --all-features
 
-  # Phase 9.2: fuzz targets are a separate workspace (nightly +
+  # Fuzz targets are a separate workspace (nightly +
   # libFuzzer for real campaigns — see fuzz/README.md). CI smokes them
   # on stable: builds every target as a plain replay binary and runs
   # the checked-in seed corpus through each, so a panic on a known
   # seed fails the build. Real coverage-guided campaigns are run
   # manually with `cargo +nightly fuzz run <target>`.
   fuzz-smoke:
-    name: fuzz seed replay (Phase 9.2)
+    name: fuzz seed replay
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

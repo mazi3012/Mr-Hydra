@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Mr Hydra terminal demo (Phase 9.3): init -> checks -> test -> approve -> verify.
+# Mr Hydra terminal demo: init -> checks -> test -> approve -> verify.
 #
-# Record it (after owner approval of a recording tool - see decision 0006):
+# Record it with asciinema:
 #   asciinema rec demo.cast -c "bash examples/demo.sh"
 # or plainly:
 #   bash examples/demo.sh

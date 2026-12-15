@@ -1,9 +1,8 @@
 name: Release
 
-# Phase 9.4 (PRD \u00a75, decision 0007): tag-triggered only. Pushing or
-# merging code never publishes anything \u2014 the owner creates the
-# `v1.0.0` tag (after PR review) to cut a release. Suggested flow:
-# merge the 9.4 prep PR, then `git tag v1.0.0 && git push origin v1.0.0`.
+# Tag-triggered only. Pushing or merging code never publishes
+# anything — a maintainer cuts a release by pushing a version tag:
+# `git tag v1.0.0 && git push origin v1.0.0`.
 on:
   push:
     tags:

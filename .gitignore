@@ -30,3 +30,13 @@ ltm/reports/*
 ltm/snapshots/*
 !ltm/snapshots/.gitkeep
 # --- /ltm-power ---
+
+# --- Local-only maintainer tooling & notes (kept on disk, never published) ---
+/HYDRA_PRD.md
+/AGENTS.md
+/.agents/
+/.kiro/
+/ltm/
+/docs/agent-context.md
+/docs/troubleshooting.md
+/docs/decisions/
