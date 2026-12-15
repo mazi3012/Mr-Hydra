@@ -48,18 +48,36 @@ YAML
 "$HYDRA" test tests.yaml || exit 1
 
 echo '--- 4. daemon: submit large payment, approve, verify ---'
+# Pick a free loopback port (the starter config uses 8080; if busy, fail loudly).
+PORT=$(python3 -c "import re,socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1]); s.close()")
+BASE="http://127.0.0.1:$PORT"
+if ! grep -q "listen:" hydra.yaml; then echo "hydra.yaml missing listen"; exit 1; fi
+python3 - "$PORT" <<'PYEOF'
+import pathlib, re, sys
+p = pathlib.Path("hydra.yaml")
+t = p.read_text()
+t2 = re.sub(r"listen:\s*127\.0\.0\.1:\d+", f"listen: 127.0.0.1:{sys.argv[1]}", t)
+assert t2 != t, "could not rewrite listen"
+p.write_text(t2)
+PYEOF
 "$HYDRA" serve > serve.log 2>&1 &
 SERVE_PID=$!
-trap 'kill $SERVE_PID 2>/dev/null' EXIT
-sleep 2
+trap 'kill $SERVE_PID 2>/dev/null; wait $SERVE_PID 2>/dev/null' EXIT
+# Wait until the daemon answers (bounded poll, no fixed sleep guess).
+for _ in $(seq 1 50); do
+  if curl -s -o /dev/null "$BASE/v1/runs" 2>/dev/null; then break; fi
+  sleep 0.2
+done
+if ! curl -s -o /dev/null "$BASE/v1/runs" 2>/dev/null; then echo "daemon did not start on $BASE"; cat serve.log; exit 1; fi
 AGENT=$(python3 -c "import json;print(json.load(open('.hydra/tokens.json'))['agent'])")
-RESP=$(curl -s -X POST http://127.0.0.1:8080/v1/actions \
+RESP=$(curl -s -X POST "$BASE/v1/actions" \
   -H "Authorization: Bearer $AGENT" -H 'Content-Type: application/json' -d @large.json)
 echo "$RESP"
 RUN=$(echo "$RESP" | python3 -c "import sys,json;print(json.load(sys.stdin)['run_id'])")
 HASH=$(echo "$RESP" | python3 -c "import sys,json;print(json.load(sys.stdin)['action_hash'])")
 "$HYDRA" approve "$RUN" --hash "$HASH" || exit 1
-sleep 1
+# Approve executes synchronously in the handler; a short bounded settle is enough.
+for _ in $(seq 1 25); do grep -q . .hydra/ledger/mock.jsonl 2>/dev/null && break; sleep 0.2; done
 kill $SERVE_PID 2>/dev/null; wait $SERVE_PID 2>/dev/null; trap - EXIT
 "$HYDRA" log verify || exit 1
 echo '== demo done: run succeeded, ledger has exactly one entry =='

@@ -254,14 +254,15 @@ caps:
   "llm_reason": "Allowed",
   "action_hash": "<hex>",
   "rule_set_hash": "<hex>",
-  "latency_us": 420,
+  "evaluation_latency_us": 420,
+  "response_latency_us": 1850,
   "trace_id": "<id>",
   "run_id": "<id>",
   "dry_run": false
 }
 ```
 
-`decision` is one of `allow`, `deny`, or `needs_approval`. `run_id`/`trace_id` are server-generated UUIDv7 (or ULID fallback) per §4.1.
+`decision` is one of `allow`, `deny`, or `needs_approval`. `run_id`/`trace_id` are server-generated UUIDv7 (or ULID fallback) per §4.1. Latency is split (close-out Fix 1, PR #31): `evaluation_latency_us` is the G2 policy-evaluation path and equals the signed `data.latency_us` in the `decision_recorded` event (§4.8); `response_latency_us` is end-to-end handler time and is never signed. On an idempotent replay the evaluation value is the originally recorded one; the response value is measured fresh.
 
 ### 4.6 Deterministic Evaluation Order
 
