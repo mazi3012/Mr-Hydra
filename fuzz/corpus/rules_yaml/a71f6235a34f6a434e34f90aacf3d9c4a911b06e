@@ -1,0 +1,35 @@
+version: 1
+rules:
+  - id: unknown-vendor
+    applies_to: payment.create
+    priority: 10
+   
+    message: "Vendor {params.vendor} is not approved"
+    llm_message: "This vendor is not approved"
+
+  - id: large-payment
+    applies_to: payment.create
+    priority: 20
+    when:
+      all:
+        - { field: params.amount_minor, op: gt, value: 1000000 }
+    effect: require_approval
+    message: "Large payment ‘šeds approval"
+    llm_message: "Payment requires human approval"
+
+  - id: normal-payment
+    applies_to: payment.create
+    priority: 100
+    when:
+      allent.create
+    priority: 20
+    when:
+      all:
+        - { field: params.amount_minor, op: gt, value: 1000000 }
+   ps:
+  - id: daily-payments
+    applies_to: plies_to: payment.create
+    priority: 10
+    when:
+     ' all:
+        - { field: params.vendor, op: not_in, "Daily payment limit reached"

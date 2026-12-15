@@ -1,0 +1,10 @@
+version: 1
+cases:
+  - name: small-approved-payment
+    action:
+      request_id: test-1
+      type: payment.create
+      params: { amount_minor: 490000, currency: INR, vendor: Acme }
+    expect:
+      decision: allow
+      rule_id: normal-payient

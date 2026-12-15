@@ -1,0 +1,7 @@
+version: 11
+data_dir: ./l
+actions: {}
+connectors:
+  hook:
+       timeout_secs: 20
+context: {}

@@ -1,0 +1,83 @@
+[package]
+name = "hydra-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Phase 9.2 (PRD section 5 Phase 9): fuzz the untrusted parsers — action
+# JSON (section 4.1) and every YAML config parser (sections 4.2-4.4,
+# 4.12 tests.yaml, 4.13 workflow). This is a separate workspace on
+# purpose: libFuzzer links its own main and needs nightly + sanitizer
+# coverage, neither of which may pollute the shipped workspace or the
+# MSRV 1.81 build (PRD section 0/7 gates: `cargo test --all-features`,
+# clippy `-D warnings`, `cargo fmt --check` run on the root workspace
+# and never see this crate).
+#
+# Run (needs nightly + cargo-fuzz; see README "Fuzzing (Phase 9.2)"):
+#   cargo +nightly fuzz run action_json
+# Plain `cargo build` / `cargo test` here also works: with the
+# `libfuzzer-sys` std-library feature off, each target is a standalone
+# stdin/replay binary, which is how CI smokes them without nightly.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+# `libfuzzer-sys` with its `link_libfuzzer` feature (the default) makes
+# the runtime supply `main`, but cargo-fuzz only enables that on
+# nightly with sanitizer coverage. For a plain stable `cargo build`
+# (CI smoke), the std-library shim below supplies `main` instead, and
+# `libfuzzer-sys` is included without its libFuzzer link. cargo-fuzz
+# builds with `--features libfuzzer` (see `fuzz/README.md`).
+libfuzzer = ["dep:libfuzzer-sys", "libfuzzer-sys/link_libfuzzer"]
+
+[dependencies]
+hydra-core = { path = "../crates/hydra-core" }
+hydra-policy = { path = "../crates/hydra-policy" }
+# Version-matched to the shipped workspace (serde_json 1.0.x) — the
+# testfile target re-serializes parsed case actions to JSON exactly as
+# `run_case` does. Lives only in this separate fuzz workspace.
+serde_json = "1.0"
+# The `libfuzzer` feature turns on the runtime link for
+# `cargo fuzz` (nightly) runs; the stable CI-smoke build compiles the
+# same targets as plain replay binaries (see the `libfuzzer` feature
+# comment above). `libfuzzer-sys`'s own defaults link the runtime, so
+# we must not disable them.
+libfuzzer-sys = { version = "0.4", optional = true }
+
+[[bin]]
+name = "action_json"
+path = "fuzz_targets/action_json.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hydra_config"
+path = "fuzz_targets/hydra_config.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rules_yaml"
+path = "fuzz_targets/rules_yaml.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "agt_yaml"
+path = "fuzz_targets/agt_yaml.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "testfile_yaml"
+path = "fuzz_targets/testfile_yaml.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "workflow_yaml"
+path = "fuzz_targets/workflow_yaml.rs"
+test = false
+doc = false

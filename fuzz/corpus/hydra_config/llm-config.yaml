@@ -1,0 +1,15 @@
+version: 1
+data_dir: ./.hydra
+head_path: ./.hydra/head.json
+listen: 127.0.0.1:8080
+agt_policy: policies/agt.yaml
+rules: policies/rules.yaml
+actions: {}
+connectors:
+  llm1:
+    kind: llm
+    idempotent: false
+    adapter: openai_compatible
+    base_url: https://api.example.com
+    model: test-model
+    api_key_env: LLM_API_KEY

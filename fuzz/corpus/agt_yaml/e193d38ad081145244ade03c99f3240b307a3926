@@ -1,0 +1,4 @@
+version: "1.0"
+agent: hydra
+policies:
+-0bation-gallowed_actions: ["p["shell:*"]

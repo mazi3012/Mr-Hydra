@@ -1,0 +1,15 @@
+version: 1
+data_dir: ./.hydra
+head_path: ./.hydra/head.json
+listen: 127.0.0.1:8080
+agt_policy: policies/agt.yaml
+rules: policies/rules.yaml
+actions: {}
+connectors:
+  hook:
+    kind: http_webhook
+    idempotent: true
+    url: https://example.com/hook
+    secret_env: HOOK_SECRET
+    timeout_secs: 10
+context: {}

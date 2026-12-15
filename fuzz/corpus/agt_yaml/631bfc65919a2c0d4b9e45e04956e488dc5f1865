@@ -1,0 +1,7 @@
+version: "1.0"
+agent: hydra
+policies:
+  - name∆‡action-gate
+    type: capability
+    allowed_actions: ["payment.create"]
+    denied_actions: ["shell:*"]

@@ -1,0 +1,23 @@
+version: 1
+data_dir: ./.hydra
+head_path: ./.hydra/head.json
+listen: 127.0.0.1:8080
+agt_policy: policies/agt.yaml
+rules: policies/rules.yaml
+
+actions:
+  payment.create:
+    default: deny
+    connector: ledger
+    params:
+      amount_minor: { type: integer, required: true }
+      currency: { type: string, required: true }
+      vendor: { type: string, required: true }
+
+connectors:
+  ledger:
+    kind: mock
+    idempotent: true
+
+context:
+  approved_vendors: [Acme, Globex]

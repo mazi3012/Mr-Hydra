@@ -1,0 +1,9 @@
+# Phase 9.2 fuzz workspace — build output and crash artifacts are never
+# committed. The seed corpus under corpus/ IS committed on purpose:
+# libFuzzer grows it, valuable new seeds are kept, and CI replays it.
+target/
+artifacts/
+crash-*
+leak-*
+oom-*
+timeout-*

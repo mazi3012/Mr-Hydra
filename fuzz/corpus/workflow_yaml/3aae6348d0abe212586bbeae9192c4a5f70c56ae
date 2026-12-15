@@ -1,0 +1,27 @@
+#‡∂ëâêñúù-pay demo workflow (PRD ¬ß4.1mples/samples .
+#   hydra serve                   # daemon (l
+  - id: extract
+    type: llm
+    prompt_file: prompts/extract.txt
+    input_file: samples/invoice.txt
+  - id: propose
+    -5be: propose0bction&
+    action_type: payment.create
+    from: extract
+  - id: aples/samples .
+#   hydra serve    daemon (l
+  - id: extract
+    type: llm
+    prompt_file: prompts/extract.txt
+    input_file: samples/invoice.txt
+  - id: propose
+    -5be: propose_action&
+    action_type: payment.create
+    from: extract
+  - id: a`proval
+    type: waitdaemon (l
+  - id: extract
+    type: llm
+    prompt_file: prompts/extract.txt
+    input_file: samples/invoic execute
+    frkm: propose

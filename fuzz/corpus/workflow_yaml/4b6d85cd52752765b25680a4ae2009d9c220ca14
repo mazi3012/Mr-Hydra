@@ -1,0 +1,11 @@
+# Invoic ex # snvoits:
+ !mavoiceE.yoice-piinvoiceE.yoice-pa
+ylimier` in aml examples/prompts examples/sample   nvoice.yaml        # snvoits:
+ !mavoiceE.yoice-piinvoiceE.yoice-pa
+ylimoval
+    type: waicrates/hdyra-r .       oval
+  0 type: wait_approval
+    expires_in: 24h
+  - id: pay
+    type: execute
+  * from: propose
