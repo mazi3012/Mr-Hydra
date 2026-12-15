@@ -545,7 +545,7 @@ fn help_lists_every_command_and_check_help_states_stateless_caps() {
     );
     assert!(
         check_help.stdout.contains("statically"),
-        "check help must state static caps (§4.7): {}",
+        "check help must state static caps: {}",
         check_help.stdout
     );
     assert!(
@@ -562,7 +562,7 @@ fn help_lists_every_command_and_check_help_states_stateless_caps() {
     );
     assert!(
         kill_help.stdout.contains("--mode"),
-        "kill help must mention --mode (§4.12): {}",
+        "kill help must mention --mode: {}",
         kill_help.stdout
     );
     assert!(
@@ -570,6 +570,42 @@ fn help_lists_every_command_and_check_help_states_stateless_caps() {
         "kill help must name the serve --chaos gate: {}",
         kill_help.stdout
     );
+}
+
+/// User-facing help must never carry build labels (phase numbers,
+/// spec section refs). Real users see only plain command help.
+#[test]
+fn help_never_shows_build_labels() {
+    let dir = scratch_dir("help-clean");
+    let mut all = String::new();
+    for args in [
+        vec!["--help"],
+        vec!["check", "--help"],
+        vec!["serve", "--help"],
+        vec!["approve", "--help"],
+        vec!["reject", "--help"],
+        vec!["resolve", "--help"],
+        vec!["run", "--help"],
+        vec!["log", "--help"],
+        vec!["kill", "--help"],
+        vec!["telegram", "--help"],
+        vec!["telegram", "setup", "--help"],
+    ] {
+        let out = run_hydra(&dir, &args);
+        assert_eq!(
+            out.code, 0,
+            "{args:?} must succeed: stdout={} stderr={}",
+            out.stdout, out.stderr
+        );
+        all.push_str(&out.stdout);
+        all.push_str(&out.stderr);
+    }
+    for banned in ["Phase ", "§", "PRD", "not yet built", "not yet implemented"] {
+        assert!(
+            !all.contains(banned),
+            "help leaked build label {banned:?}: {all}"
+        );
+    }
 }
 
 /// T06/T07 via the CLI: stateful check appends signed events, the

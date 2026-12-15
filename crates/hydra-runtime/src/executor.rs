@@ -91,7 +91,9 @@ pub enum ExecutionError {
     WrongState { run_id: String, state: RunState },
     #[error("stored payload missing for run {0:?} (payload_hash {1:?})")]
     PayloadMissing(String, Option<String>),
-    #[error("payload hash mismatch for run {run_id:?}: stored {stored:?} != approved {expected:?} (T16)")]
+    #[error(
+        "payload hash mismatch for run {run_id:?}: stored {stored:?} != approved {expected:?}"
+    )]
     HashMismatch {
         run_id: String,
         stored: String,
@@ -99,7 +101,7 @@ pub enum ExecutionError {
     },
     #[error("payload does not parse as an action request for run {0:?}: {1}")]
     PayloadUnparseable(String, String),
-    #[error("attempt fence violated for run {run_id:?}: attempt {attempt} is stale (current {current}) (T17)")]
+    #[error("stale attempt for run {run_id:?}: attempt {attempt} is stale (current {current})")]
     StaleAttempt {
         run_id: String,
         attempt: i64,

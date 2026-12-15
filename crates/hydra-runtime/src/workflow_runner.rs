@@ -56,9 +56,11 @@ pub enum WorkflowRunError {
     AlreadyFinished { run_id: String, state: RunState },
     #[error("workflow step {step:?} failed: {detail}")]
     StepFailed { step: String, detail: String },
-    #[error("workflow step {step:?} exhausted max_attempts={max_attempts} (persisted across restarts, T22)")]
+    #[error(
+        "workflow step {step:?} exhausted max_attempts={max_attempts} (persisted across restarts)"
+    )]
     AttemptsExhausted { step: String, max_attempts: u64 },
-    #[error("workflow token budget exceeded before step {step:?}: persisted tokens {spent} + next charge {charge} > max_tokens {max_tokens} (T22)")]
+    #[error("workflow token budget exceeded before step {step:?}: persisted tokens {spent} + next charge {charge} > max_tokens {max_tokens}")]
     TokenBudgetExceeded {
         step: String,
         spent: u64,
@@ -67,9 +69,9 @@ pub enum WorkflowRunError {
     },
     #[error("workflow aborted: proposed action was denied ({rule_id}: {reason})")]
     Denied { rule_id: String, reason: String },
-    #[error("workflow aborted: repeated identical action_hash {hash} after a deny (re-prompt loop refused, §7.3)")]
+    #[error("workflow aborted: repeated identical action_hash {hash} after a deny (re-prompt loop refused)")]
     RepeatedHashAfterDeny { hash: String },
-    #[error("workflow aborted: approval expired after {secs}s (expires_in, §4.13)")]
+    #[error("workflow aborted: approval expired after {secs}s")]
     ApprovalExpired { secs: u64 },
     #[error("workflow llm step {step:?} failed: {detail}")]
     LlmFault { step: String, detail: String },
@@ -117,7 +119,7 @@ fn read_checkpoints(store: &EventStore, run_id: &str) -> Result<Vec<Checkpoint>,
                 step: body.step_id.clone().unwrap_or_default(),
                 detail: format!(
                     "checkpoint output_hash {output_hash} has no payloads row; \
-                     cannot replay step without re-calling (fail closed, T21)"
+                     cannot replay step without re-calling (failing closed)"
                 ),
             }
         })?;
@@ -702,7 +704,7 @@ impl WorkflowRunner {
         let action = parse_action_request(&raw, self.registry.as_ref()).map_err(|e| {
             WorkflowRunError::StepFailed {
                 step: step.id.clone(),
-                detail: format!("proposed action failed strict parse (§4.1): {e}"),
+                detail: format!("proposed action failed strict parse: {e}"),
             }
         })?;
         // §7.3: repeated identical action_hash after a deny aborts
@@ -1037,10 +1039,14 @@ impl WorkflowRunner {
             }
             let attempts_so_far = persisted_attempts(&checkpoints, &step.id);
             if attempts_so_far >= self.definition.limits.max_attempts {
-                return self.abort(store, &step, &format!(
-                    "step {:?} exhausted max_attempts={} across restarts ({} persisted attempts, T22)",
+                return self.abort(
+                    store,
+                    &step,
+                    &format!(
+                    "step {:?} exhausted max_attempts={} across restarts ({} persisted attempts)",
                     step.id, self.definition.limits.max_attempts, attempts_so_far
-                ));
+                ),
+                );
             }
             let this_attempt = {
                 let e = last_attempts
@@ -1105,10 +1111,14 @@ impl WorkflowRunner {
                     // Token budget (§4.13): checked after each llm
                     // step; exceeding aborts before the next step.
                     if spent > self.definition.limits.max_tokens {
-                        return self.abort(store, &step, &format!(
-                            "token budget exceeded after step {:?}: spent {spent} > max_tokens {} (T22)",
+                        return self.abort(
+                            store,
+                            &step,
+                            &format!(
+                            "token budget exceeded after step {:?}: spent {spent} > max_tokens {}",
                             step.id, self.definition.limits.max_tokens
-                        ));
+                        ),
+                        );
                     }
                 }
                 WorkflowStepKind::ProposeAction { action_type, from } => {
@@ -1129,13 +1139,13 @@ impl WorkflowRunner {
                         }
                         ProposeOutcome::Denied { rule_id, reason } => {
                             return self.abort(store, &step, &format!(
-                                "propose_action {:?} denied ({rule_id}: {reason}); workflow aborted, no execute ran (§4.13)",
+                                "propose_action {:?} denied ({rule_id}: {reason}); workflow aborted, no execute ran",
                                 step.id
                             ));
                         }
                         ProposeOutcome::RepeatedAfterDeny { hash } => {
                             return self.abort(store, &step, &format!(
-                                "propose_action {:?} repeated identical action_hash {hash} after a deny; aborted without re-prompting (§7.3)",
+                                "propose_action {:?} repeated identical action_hash {hash} after a deny; aborted without re-prompting",
                                 step.id
                             ));
                         }
@@ -1152,15 +1162,19 @@ impl WorkflowRunner {
                         WaitOutcome::Awaiting => return Ok(WorkflowOutcome::AwaitingApproval),
                         WaitOutcome::Expired => {
                             return self.abort(store, &step, &format!(
-                                "wait_approval {:?} expired after {expires_in_secs}s; workflow aborted (§4.13)",
+                                "wait_approval {:?} expired after {expires_in_secs}s; workflow aborted",
                                 step.id
                             ));
                         }
                         WaitOutcome::Denied { rule_id, reason } => {
-                            return self.abort(store, &step, &format!(
-                                "wait_approval {:?} denied ({rule_id}: {reason}); workflow aborted (§4.13)",
+                            return self.abort(
+                                store,
+                                &step,
+                                &format!(
+                                "wait_approval {:?} denied ({rule_id}: {reason}); workflow aborted",
                                 step.id
-                            ));
+                            ),
+                            );
                         }
                     }
                 }
@@ -1181,7 +1195,7 @@ impl WorkflowRunner {
                         }
                         ExecuteOutcome::Unknown(detail) => {
                             return self.abort(store, &step, &format!(
-                                "execute {:?} outcome unknown: {detail} (needs_reconciliation; operator resolves §4.9)",
+                                "execute {:?} outcome unknown: {detail} (outcome unknown; an operator must settle it)",
                                 step.id
                             ));
                         }

@@ -1255,7 +1255,7 @@ pub async fn execute_effect(
                         resp.status
                     );
                     Ok(format!(
-                        "approved (hash {}…). Execution committed per §4.9.",
+                        "approved (hash {}…). Approved and executed.",
                         hash_prefix(&resp.action_hash)
                     ))
                 }

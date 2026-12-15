@@ -93,9 +93,9 @@ pub trait Connector: Send + Sync {
 /// Error type for connector construction / validation.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectorError {
-    #[error("connector {name:?} is an llm connector; llm connectors serve workflow llm steps (Phase 7, PRD §4.13), not action execution")]
+    #[error("connector {name:?} is an llm connector; llm connectors serve workflow llm steps, not action execution")]
     LlmAsAction { name: String },
-    #[error("webhook secret env var {0:?} is not set (loaded at startup, §4.2); refusing to build the connector")]
+    #[error("webhook secret env var {0:?} is not set (loaded at startup); refusing to build the connector")]
     SecretEnvMissing(String),
     #[error("connector io error: {0}")]
     Io(#[from] std::io::Error),
