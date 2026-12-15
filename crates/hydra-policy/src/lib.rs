@@ -13,8 +13,8 @@
 //! `tests.yaml` loader + deterministic case runner ([`testfile`])
 //! behind `hydra test` (§4.12). This is the ONLY crate allowed to
 //! depend on
-//! `agentmesh` / `serde_yaml` (PRD §3.1 boundary rule; decision 0002).
-//! See `HYDRA_PRD.md` §§2, 4.2–4.4, 5.
+//! `agentmesh` / `serde_yaml` (dependency boundary rule).
+//! See `docs/architecture.md`.
 
 pub mod agt;
 pub mod config;

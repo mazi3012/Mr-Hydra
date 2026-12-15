@@ -1,6 +1,6 @@
-# Mr Hydra v1.0.0 container (Phase 9.4, PRD \u00a75).
+# Mr Hydra v1.0.0 container.
 #
-# The daemon is loopback-only over plaintext HTTP by design (\u00a74.11):
+# The daemon is loopback-only over plaintext HTTP by design:
 # publish the port on the host loopback only, or put the container
 # behind a TLS reverse proxy / VPN \u2014 never expose it directly.
 #
@@ -11,7 +11,7 @@
 #     sh -c 'hydra init --dir /data && hydra serve'
 #
 # `init` is idempotent-safe to re-run only on a fresh dir; stop the
-# container before re-init. One writer lock per data dir (\u00a74.8):
+# container before re-init. One writer lock per data dir:
 # run exactly one container per volume.
 
 FROM rust:1.81-bookworm AS build

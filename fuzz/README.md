@@ -1,12 +1,12 @@
-# Fuzzing (Phase 9.2)
+# Fuzzing
 
-PRD §5 Phase 9.2: *"Fuzz action JSON and YAML config parsers."* This
+This
 directory is a **separate Cargo workspace** (`fuzz/Cargo.toml`) of
 libFuzzer targets over every untrusted-input parser. It is deliberately
 outside the shipped workspace: libFuzzer links its own `main` and needs
 nightly sanitizer coverage, neither of which may pollute the MSRV 1.81
-build or the `hydra` binary (PRD §0/§7 gates run on the root workspace
-and never see this crate).
+build or the `hydra` binary (the workspace gates run on the root
+workspace and never see this crate).
 
 ## Targets
 
@@ -21,7 +21,7 @@ and never see this crate).
 
 The invariant every target asserts is **totality**: any input bytes
 must produce `Ok`/`Err` — never a panic, hang, abort, or unbounded
-memory. A libFuzzer crash (panic/abort/timeout/OOM) is a 9.2 finding.
+memory. A libFuzzer crash (panic/abort/timeout/OOM) is a fuzzing finding.
 
 ## Run
 
@@ -129,4 +129,4 @@ Notes from the baseline run:
 3. Fix the parser (never weaken the target's assertions), re-run the
    campaign, and commit the minimized input as a seed under
    `fuzz/corpus/<target>/` so CI replays it forever.
-4. Note the fix in `docs/troubleshooting.md` and save an LTM checkpoint.
+4. Note the fix in `CHANGELOG.md` and add the minimized input as a regression seed.

@@ -1,4 +1,4 @@
-# Invoice-pay demo workflow (PRD §4.13, Phase 7 exit gate).
+# Invoice-pay demo workflow.
 #
 # Run it:
 #   hydra init --dir .            # in a scratch workspace

@@ -1,7 +1,7 @@
 # Mr Hydra — Quickstart
 
-From zero to an explained, approval-gated decision in under a minute (goal G1, PRD §1.1).
-You need: a Rust toolchain >= 1.81 (the workspace MSRV, `Cargo.toml:24`) — any
+From zero to an explained, approval-gated decision in under a minute.
+You need: a Rust toolchain >= 1.81 (the workspace MSRV) — any
 recent stable via rustup works — and about 2 minutes for the first build. No daemon, network
 service, or account is needed for steps 1–4.
 
@@ -16,7 +16,7 @@ git clone https://github.com/mazi3012/Mr-Hydra.git
 cd Mr-Hydra
 cargo build --release            # the `hydra` binary lands in target/release/
 export PATH="$PWD/target/release:$PATH"
-hydra --version                  # hydra 0.1.0
+hydra --version                  # hydra 1.0.0
 ```
 
 (`cargo build` without `--release` also works and puts the binary in
@@ -46,8 +46,8 @@ never printed.
 
 ## 2. Ask for a decision (stateless check)
 
-`hydra check` runs the full decision path (strict parser → registry → AGT gate →
-Hydra rules → static caps, PRD §4.6) and prints one explained JSON decision.
+`hydra check` runs the full decision path (strict parser -> registry -> AGT gate ->
+Hydra rules -> static caps) and prints one explained JSON decision.
 Exit codes: `0` allow, `1` deny, `2` error, `3` needs approval.
 
 ```bash
@@ -71,8 +71,8 @@ Why: `Acme` is an approved vendor and 980000 ≤ 1,000,000 (the starter
 `normal-payment` rule) → allow. 1,500,000 trips `large-payment` (> 1,000,000) → a
 human must approve. `Stranger` is not in `context.approved_vendors` → deny
 (`unknown-vendor` wins over the also-matching allow rule). Amounts are integer
-minor units (paise/cents) — `10000.50` is a parse failure by design (T03), and
-`amount_minor` is required (T01).
+minor units (paise/cents) — `10000.50` is a parse failure by design, and
+`amount_minor` is required.
 
 Stateless `check` writes nothing and reserves no cap; its cap verdict assumes an
 empty window. Live rolling caps need the daemon (step 4). `hydra check --db .hydra/state.db`
@@ -102,7 +102,7 @@ hydra test tests.yaml
 ```
 
 Edit `hydra.yaml` / `policies/*.yaml` freely — unknown keys, duplicate keys, and
-references to undeclared params/connectors fail startup loudly (T05), never
+references to undeclared params/connectors fail startup loudly, never
 silently widen policy. The `rule_set_hash` changes with any byte edit to the
 three policy files, which is how the audit log pins exactly which policy
 version decided each action.
@@ -144,7 +144,7 @@ hydra log            # redacted events in seq order (hashes only, no raw params)
 ```
 
 Live caps now apply: five 999,900-minor INR payments fit under the starter
-5,000,000 daily cap; the sixth denies as `cap:daily-payments` (T09).
+5,000,000 daily cap; the sixth denies as `cap:daily-payments`.
 
 ## 5. Workflows (optional)
 
@@ -159,7 +159,7 @@ hydra run invoice.yaml     # terminal 2, daemon from step 4 still running
 See `examples/invoice.yaml` header for the exact flow: mock LLM extracts
 the payment params, Hydra evaluates them, large amounts wait for approval, and
 the execute step runs only after that. Workflow files are confined to their own
-directory (PRD §4.13).
+directory.
 
 ## 6. Telegram approvals (optional)
 
@@ -172,7 +172,7 @@ hydra telegram setup       # no-echo token prompt; send /start to the bot when a
 
 After that, `/pending` in Telegram lists approvals with single-use Approve/Reject
 buttons, and alerts arrive on `needs_approval` / `dead_letter` /
-`needs_reconciliation`. Full contract: PRD §4.14. Tokens entered over Telegram
+`needs_reconciliation`. See `docs/architecture.md`.14. Tokens entered over Telegram
 chat are ignored by design.
 
 ## Troubleshooting
@@ -180,18 +180,17 @@ chat are ignored by design.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `hydra: command not found` | Binary not on PATH | Step 0 PATH line, or call `target/release/hydra` directly |
-| Startup aborts on a policy file | Missing/invalid `agt.yaml`/`rules.yaml` (T05) | Fix the named file; Hydra fails closed on purpose |
-| `decision: deny, rule_id: invalid_action` | Missing required param, float `_minor`, duplicate key (T01/T03) | Match the `params` schema in `hydra.yaml` |
-| `decision: deny, rule_id: unknown_action` | Action type not registered (T02) | Register it under `actions:` in `hydra.yaml` |
+| Startup aborts on a policy file | Missing/invalid `agt.yaml`/`rules.yaml` | Fix the named file; Hydra fails closed on purpose |
+| `decision: deny, rule_id: invalid_action` | Missing required param, float `_minor`, duplicate key | Match the `params` schema in `hydra.yaml` |
+| `decision: deny, rule_id: unknown_action` | Action type not registered | Register it under `actions:` in `hydra.yaml` |
 | `401` from the daemon | Wrong/empty token | Use the agent token for `POST /v1/actions`; admin token only for approvals |
-| `403` on approve | Agent token used for an admin endpoint (T12) | `hydra approve` reads the admin token itself — just run it |
+| `403` on approve | Agent token used for an admin endpoint | `hydra approve` reads the admin token itself — just run it |
 | Exit 3 from `check` | `needs_approval` is a normal outcome, not an error | Approve via the daemon/`hydra approve`, or lower the amount in tests |
-| `hydra log verify` fails | Store copy incomplete or tampered (T07/T08) | Restore store + `head.json` + keys as one unit (threat model §4) |
+| `hydra log verify` fails | Store copy incomplete or tampered | Restore store + `head.json` + keys as one unit (threat model §4) |
 
 ## Rehearsal record
 
-- **2026-12-15 (Phase 9.3):** every command above was executed against the current
-  binary in a clean scratch directory (init → check allow/large/deny with exits
-  0/3/1 → `hydra test` PASS → daemon submit → `hydra approve` → ledger entry =
-  `succeeded` → `log verify` OK). The owner walk on their own machine is still
-  pending (decision `0006`) — the Phase 9 exit gate is not claimed until then.
+- **2026-12-15:** every command above was executed against the current binary in
+  a clean scratch directory (init -> check allow/large/deny with exits 0/3/1 ->
+  `hydra test` PASS -> daemon submit -> `hydra approve` -> ledger entry =
+  `succeeded` -> `log verify` OK).

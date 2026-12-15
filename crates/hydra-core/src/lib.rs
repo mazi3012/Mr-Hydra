@@ -16,7 +16,7 @@
 //! §4.8: `signature = base64(Ed25519_sign(32_digest_bytes))`) via
 //! [`SigningKey`]/[`VerifyingKey`]. `ActionRequest::action_hash` applies
 //! the §4.1 formula `lowercase_hex(SHA-256(JCS({"type": ..., "params":
-//! ...})))`. See `HYDRA_PRD.md` §5.
+//! ...}))). See `docs/architecture.md`.
 
 mod canonical;
 mod crypto;
