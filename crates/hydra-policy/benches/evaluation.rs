@@ -40,7 +40,7 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use hydra_core::{parse_action_request, ActionRequest};
+use hydra_core::{parse_action_request, ActionRequest, Decision};
 use hydra_policy::{AgtAdapter, HydraConfig, Ruleset};
 
 /// Starter `hydra.yaml` shape (mirrors the `hydra init` template).
@@ -59,6 +59,7 @@ actions:
       amount_minor: { type: integer, required: true }
       currency: { type: string, required: true }
       vendor: { type: string, required: true }
+      memo: { type: string, required: false }
 
 connectors:
   ledger:
@@ -121,11 +122,16 @@ caps:
     message: "Daily payment limit reached"
 "#;
 
-/// An ordinary in-limit payment from an approved vendor (allow).
+/// An ordinary in-limit payment from an approved vendor (allow). The
+/// `memo` param is present because the scaling rules below reference
+/// `params.memo`; an absent optional field faults every generated
+/// rule (`condition_matches` -> `RuleFault`) and the scan would never
+/// happen (the original flat 1/100/1000 scaling numbers were exactly
+/// that fault path).
 const ALLOW_JSON: &str = r#"{
   "request_id": "bench-allow-1",
   "type": "payment.create",
-  "params": {"amount_minor": 500000, "currency": "INR", "vendor": "Acme"}
+  "params": {"amount_minor": 500000, "currency": "INR", "vendor": "Acme", "memo": "bench"}
 }"#;
 
 /// An over-threshold payment (needs approval).
@@ -225,6 +231,82 @@ fn bench_evaluation(c: &mut Criterion) {
     });
 
     group.finish();
+
+    // --- Ruleset scaling (follow-up probes) -------------------------------
+    // Generated policies with N never-matching deny rules ahead of the
+    // decisive allow: evaluation must scan every applicable rule, so
+    // latency grows linearly in N. Sizes 1 / 100 / 1000 bracket any
+    // plausible operator policy. The AGT gate still runs (same stack).
+    let mut scaling = c.benchmark_group("rules_scaling");
+    scaling.measurement_time(Duration::from_secs(3));
+    scaling.sample_size(100);
+    for &n in &[1usize, 100, 1000] {
+        let rules = Ruleset::parse(&generated_rules_yaml(n), &stack.config)
+            .expect("generated rules must parse");
+        // Measurement guard (outside the timed region): the decisive
+        // allow must actually win. If a field a generated rule
+        // references were absent from the bench action, evaluation
+        // would fault on the first generated rule and short-circuit
+        // to `rule_error` without scanning — the timed numbers would
+        // then measure a fault path, not a scan (that is exactly what
+        // produced the original flat 1/100/1000 scaling numbers).
+        let probe = rules.evaluate(&stack.config, &stack.agt, &allow);
+        assert_eq!(
+            (probe.decision, probe.rule_id.as_str()),
+            (Decision::Allow, "decisive-allow"),
+            "scaling size {n}: decisive rule must win, got {:?}/{:?} \
+             (timed region would not measure a full scan)",
+            probe.decision,
+            probe.rule_id
+        );
+        let label = format!("evaluate_{n}_rules_decisive_last");
+        scaling.bench_function(label, |b| {
+            b.iter(|| {
+                let eval = rules.evaluate(&stack.config, &stack.agt, black_box(&allow));
+                black_box(eval)
+            });
+        });
+    }
+    scaling.finish();
+}
+
+/// A rules document with `n` never-matching deny rules (unique memo
+/// values the bench action never carries) followed by the decisive
+/// allow rule — the worst case for the §4.6 step-4 scan: every rule is
+/// tested before the allow matches. Priorities ascend so evaluation
+/// order is generation order.
+fn generated_rules_yaml(n: usize) -> String {
+    let mut out = String::from("version: 1\nrules:\n");
+    for i in 0..n {
+        out.push_str(&format!(
+            concat!(
+                "  - id: nomatch-{i}\n",
+                "    applies_to: payment.create\n",
+                "    priority: {}\n",
+                "    when:\n",
+                "      all:\n",
+                "        - {{ field: params.memo, op: eq, value: \"never-{i}\" }}\n",
+                "    effect: deny\n",
+                "    message: \"never matches\"\n"
+            ),
+            10 + i,
+            i = i
+        ));
+    }
+    out.push_str(&format!(
+        concat!(
+            "  - id: decisive-allow\n",
+            "    applies_to: payment.create\n",
+            "    priority: {}\n",
+            "    when:\n",
+            "      all:\n",
+            "        - {{ field: params.amount_minor, op: lte, value: 1000000 }}\n",
+            "    effect: allow\n",
+            "    message: \"Within limit\"\n"
+        ),
+        10 + n
+    ));
+    out
 }
 
 criterion_group!(benches, bench_evaluation);

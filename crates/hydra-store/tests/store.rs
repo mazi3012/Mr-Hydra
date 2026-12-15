@@ -595,3 +595,169 @@ fn window_labels_parse() {
     assert_eq!(hydra_store::parse_window_secs(""), None);
     assert_eq!(hydra_store::parse_window_secs("h"), None);
 }
+
+// ---------------------------------------------------------------------
+// P3b: open fails closed when the signed head checkpoint does not
+// verify against the replayed log. `log verify` already detected tail
+// truncation; the writer used to open anyway, append, and rewrite the
+// head -- laundering the truncation in one write. The documented
+// DB-ahead-of-checkpoint crash window (head at a valid ancestor) must
+// still open and re-advance on the next append.
+// ---------------------------------------------------------------------
+
+fn open_err(dir: &Path) -> hydra_store::StoreError {
+    match EventStore::open(options(dir, 7)) {
+        Ok(_) => panic!("open must fail closed"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn open_refuses_tail_truncated_log() {
+    let dir = scratch("open-truncated");
+    {
+        let mut store = open(&dir);
+        store
+            .append_decision(decision_input("req-1", 100, "allow", vec![], None))
+            .expect("append 1");
+        store
+            .append_decision(decision_input("req-2", 200, "allow", vec![], None))
+            .expect("append 2");
+    }
+    tamper_db(
+        &dir,
+        "DELETE FROM events WHERE seq = (SELECT MAX(seq) FROM events)",
+    );
+    let err = open_err(&dir);
+    assert!(
+        err.to_string().contains("head checkpoint"),
+        "expected head-checkpoint refusal, got: {err}"
+    );
+}
+
+#[test]
+fn open_refuses_missing_head_over_nonempty_log() {
+    let dir = scratch("open-head-missing");
+    {
+        let mut store = open(&dir);
+        store
+            .append_decision(decision_input("req-1", 100, "allow", vec![], None))
+            .expect("append");
+    }
+    std::fs::remove_file(dir.join("head.json")).expect("remove head");
+    let err = open_err(&dir);
+    assert!(
+        matches!(err, hydra_store::StoreError::HeadMissing { .. }),
+        "expected HeadMissing, got: {err:?}"
+    );
+}
+
+#[test]
+fn open_refuses_malformed_head_over_nonempty_log() {
+    let dir = scratch("open-head-malformed");
+    {
+        let mut store = open(&dir);
+        store
+            .append_decision(decision_input("req-1", 100, "allow", vec![], None))
+            .expect("append");
+    }
+    std::fs::write(dir.join("head.json"), "not json at all").expect("corrupt head");
+    let err = open_err(&dir);
+    assert!(
+        err.to_string().contains("head checkpoint"),
+        "expected head refusal, got: {err}"
+    );
+}
+
+#[test]
+fn open_refuses_badly_signed_head() {
+    let dir = scratch("open-head-badsig");
+    let (seq, hash) = {
+        let mut store = open(&dir);
+        store
+            .append_decision(decision_input("req-1", 100, "allow", vec![], None))
+            .expect("append");
+        (
+            store.tail_seq(),
+            store.tail_hash().expect("tail hash").to_owned(),
+        )
+    };
+    let wrong_key = SigningKey::from_bytes(&[9u8; 32]).expect("wrong key");
+    hydra_store::write_checkpoint(&dir.join("head.json"), seq, &hash, &wrong_key)
+        .expect("forge head with wrong key");
+    let err = open_err(&dir);
+    assert!(
+        err.to_string().contains("head checkpoint"),
+        "expected head refusal, got: {err}"
+    );
+}
+
+#[test]
+fn open_refuses_head_with_foreign_hash() {
+    let dir = scratch("open-head-foreign");
+    let seq = {
+        let mut store = open(&dir);
+        store
+            .append_decision(decision_input("req-1", 100, "allow", vec![], None))
+            .expect("append");
+        store.tail_seq()
+    };
+    let signing = SigningKey::from_bytes(&[7u8; 32]).expect("signing key");
+    hydra_store::write_checkpoint(&dir.join("head.json"), seq, &"0".repeat(64), &signing)
+        .expect("write foreign-hash head");
+    let err = open_err(&dir);
+    assert!(
+        err.to_string().contains("head checkpoint"),
+        "expected head refusal, got: {err}"
+    );
+}
+
+#[test]
+fn open_allows_head_at_valid_ancestor_and_reappends() {
+    let dir = scratch("open-ancestor");
+    let (anc_seq, anc_hash, verifying) = {
+        let mut store = open(&dir);
+        let v = store.verifying_key();
+        store
+            .append_decision(decision_input("req-1", 100, "allow", vec![], None))
+            .expect("append 1");
+        let anc = (
+            store.tail_seq(),
+            store.tail_hash().expect("tail hash").to_owned(),
+        );
+        store
+            .append_decision(decision_input("req-2", 200, "allow", vec![], None))
+            .expect("append 2");
+        (anc.0, anc.1, v)
+    };
+    // Simulate a crash between the second batch's DB commit and its
+    // checkpoint write: head still names the first batch's tail.
+    let signing = SigningKey::from_bytes(&[7u8; 32]).expect("signing key");
+    hydra_store::write_checkpoint(&dir.join("head.json"), anc_seq, &anc_hash, &signing)
+        .expect("roll head back to ancestor");
+    // The crash window must stay openable...
+    let mut store = open(&dir);
+    // ...and the next append re-advances the head past the ancestor.
+    store
+        .append_decision(decision_input("req-3", 300, "allow", vec![], None))
+        .expect("append 3");
+    let head =
+        hydra_store::read_checkpoint(&dir.join("head.json"), &verifying).expect("head re-advanced");
+    assert_eq!(head.seq, store.tail_seq());
+    assert_eq!(Some(head.hash.as_str()), store.tail_hash());
+    drop(store);
+    assert!(
+        verify(&dir, &verifying).is_ok(),
+        "recovered store must verify"
+    );
+}
+
+#[test]
+fn open_fresh_empty_store_without_head_works() {
+    let dir = scratch("open-fresh");
+    let mut store = open(&dir);
+    store
+        .append_decision(decision_input("req-1", 100, "allow", vec![], None))
+        .expect("append into fresh store");
+    assert!(store.tail_seq() >= 2, "append must have sequenced events");
+}

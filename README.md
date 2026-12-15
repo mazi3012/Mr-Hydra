@@ -267,6 +267,20 @@ Results (`phase9.1` baseline, 2026-12-15; Intel Core i5-6500 @ 3.20 GHz, Linux x
 
 **G2 verdict:** the combined decision path runs at ~7.4 µs mean (~10 µs p99, ~11 µs worst) — roughly 670× inside the p99 < 5 ms budget and ~4,700× inside the 50 ms worst-case ceiling (disk fsync excluded per G2's scope). Absolute numbers are machine-specific; the published envelope is what G2 asserts. 9.1 merged via PR #29 as part of the 9.1→9.2 stack; 9.2 fuzzing is documented below.
 
+### Ruleset scaling (`rules_scaling`, decisive rule last)
+
+`evaluate` is a plain linear scan over the ruleset (no indexing), so cost grows linearly with rule count. The `rules_scaling` benches place the decisive allow rule **last**, forcing a full scan, against 1 / 100 / 1000 rules (same machine class / `phase9.1` baseline conditions; 100 samples, 3 s window; mean shown with 95% CI):
+
+| Rules | Mean (95% CI) |
+| ---: | --- |
+| 1 | 2.09 µs [2.02, 2.17] |
+| 100 | 12.46 µs [11.93, 13.10] |
+| 1000 | 120.27 µs [114.53, 127.12] |
+
+That is ~0.12 µs per additional rule. Even a 1,000-rule stack evaluates in ~120 µs — roughly 40× inside the 5 ms G2 p99 budget — so ruleset size is not a G2 risk at realistic scale.
+
+> **Measurement-integrity note:** an earlier scaling run reported flat ~2 µs at every size. That was a bench artifact, not engine behaviour: the bench action JSON was missing the rule's expected `memo` field, so rule #1 faulted (`rule_error` deny) immediately and the remaining rules were never scanned. The bench now includes `"memo": "bench"` and asserts — outside the timed region — that every scaling case actually reaches the decisive rule (`Allow` via `decisive-allow`) before timing. Treat any flat-with-size curve from this bench as suspect until that guard passes.
+
 ## Fuzzing the untrusted parsers (Phase 9.2)
 
 Phase 9.2 fuzzes every untrusted-input parser (PRD §5 Phase 9.2): the strict action-JSON parser (§4.1) and every YAML loader — `hydra.yaml` (§4.2), `policies/rules.yaml` (§4.4), the pinned AGT profile (§4.3), `tests.yaml` (§4.12), and workflows (§4.13, incl. path confinement). The targets live in a **separate Cargo workspace** under `fuzz/` (`fuzz/Cargo.toml`) of libFuzzer (`cargo-fuzz 0.13.2`) binaries, deliberately outside the shipped workspace: libFuzzer links its own `main` and needs nightly sanitizer coverage, neither of which may pollute the MSRV 1.81 build or the `hydra` binary. The invariant every target asserts is **totality**: any input bytes must produce `Ok`/`Err` — never a panic, hang, abort, or unbounded memory.

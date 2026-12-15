@@ -187,7 +187,20 @@ pub struct DecisionResponse {
     pub llm_reason: String,
     pub action_hash: Option<String>,
     pub rule_set_hash: String,
-    pub latency_us: u64,
+    /// Policy-evaluation latency in microseconds: parse + registry +
+    /// AGT/rules evaluation + live cap verdict, frozen just before the
+    /// signed `decision_recorded` append. This is the value stored in
+    /// the signed log as `latency_us` (the §4.8 field name is frozen by
+    /// the closed event schema) and the number G2 is judged against.
+    /// It excludes store-lock queueing, the fsync commit itself, and
+    /// execution. On an idempotent replay it is the originally recorded
+    /// value, not a fresh measurement.
+    pub evaluation_latency_us: u64,
+    /// End-to-end handler latency in microseconds: from handler entry
+    /// to this response, including store-lock queueing, the signed
+    /// commit (fsync), and synchronous execution. Operational metric
+    /// only — never compare against G2.
+    pub response_latency_us: u64,
     pub trace_id: Option<String>,
     pub run_id: Option<String>,
     pub dry_run: bool,
@@ -628,8 +641,20 @@ async fn post_actions(
 ) -> ApiResult<Json<DecisionResponse>> {
     let headers = req.headers().clone();
     require_role(&headers, &state.tokens, Role::Agent)?;
+    // Two clocks, never conflated (see `DecisionResponse`):
+    // - `started` (handler entry) -> `response_latency_us`: end-to-end
+    //   wall time including lock queueing, the fsync commit, and
+    //   execution. Operational metric only.
+    // - `eval_started` (body read, just before parse) ->
+    //   `evaluation_latency_us` / the signed `latency_us`: the G2
+    //   policy-evaluation path. On the fresh-decision path it is frozen
+    //   after the in-lock cap verdict, immediately before the append —
+    //   so it includes lock *hold* time for the verdict (which is
+    //   evaluation work) but never lock *queueing* wait or execution.
+    //   The early-exit parse denies below report the elapsed value at
+    //   the point of denial.
     let started = std::time::Instant::now();
-    let latency_us = move || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let response_latency_us = || elapsed_us(started);
 
     // Raw body so duplicate keys / unknown fields reach the strict
     // parser (§4.1) instead of being silently collapsed by serde;
@@ -641,6 +666,8 @@ async fn post_actions(
         return Err(err_413());
     }
     let raw = String::from_utf8_lossy(&bytes).into_owned();
+    let eval_started = std::time::Instant::now();
+    let evaluation_latency_us = || elapsed_us(eval_started);
 
     let registry = state.config.registry();
     let hash = rule_set_hash(&state.config, &state.agt, &state.rules)
@@ -658,7 +685,8 @@ async fn post_actions(
                     "Blocked by policy",
                     None,
                     &hash,
-                    latency_us(),
+                    evaluation_latency_us(),
+                    response_latency_us(),
                     None,
                     Some(&trace_id),
                     false,
@@ -678,7 +706,8 @@ async fn post_actions(
                 "Blocked by policy",
                 None,
                 &hash,
-                latency_us(),
+                evaluation_latency_us(),
+                response_latency_us(),
                 None,
                 Some(&trace_id),
                 false,
@@ -724,6 +753,15 @@ async fn post_actions(
                     .collect()
             })
             .unwrap_or_default();
+        // Idempotent replay: report the *recorded* evaluation latency
+        // (the signed `latency_us`), never a fresh measurement — the
+        // caller must observe the same evaluation figure on every
+        // replay of the same decision.
+        let recorded_evaluation_us = body
+            .data
+            .get("latency_us")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
         return ok_response(
             decision,
             body.rule_id.as_deref().unwrap_or_default(),
@@ -735,7 +773,8 @@ async fn post_actions(
                 .unwrap_or_default(),
             Some(action_hash.clone()),
             &hash,
-            latency_us(),
+            recorded_evaluation_us,
+            response_latency_us(),
             Some(existing_run),
             Some(&trace_id),
             false,
@@ -792,6 +831,13 @@ async fn post_actions(
     };
 
     let run_id = new_id();
+    // Freeze the evaluation latency now — after the in-lock cap
+    // verdict, immediately before the signed append. This value is
+    // stored as `decision_recorded.latency_us` and echoed as
+    // `evaluation_latency_us`; it never includes the commit fsync or
+    // execution. (The cap:racing re-append below reuses this frozen
+    // value via `..input`.)
+    let evaluation_us = evaluation_latency_us();
     let input = DecisionAppend {
         run_id: run_id.clone(),
         request_id: request_id.clone(),
@@ -803,7 +849,7 @@ async fn post_actions(
         reason: final_reason.clone(),
         llm_reason: final_llm_reason.clone(),
         rule_set_hash: hash.clone(),
-        latency_us: latency_us(),
+        latency_us: evaluation_us,
         action_hash: action_hash.clone(),
         caps,
         expires_at,
@@ -858,7 +904,8 @@ async fn post_actions(
         &final_llm_reason,
         Some(action_hash),
         &hash,
-        latency_us(),
+        evaluation_us,
+        response_latency_us(),
         Some(run_id),
         Some(&trace_id),
         false,
@@ -1715,6 +1762,12 @@ fn server_err_to_response(e: ServerError) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"error": e.to_string()})))
 }
 
+/// Microseconds elapsed on `started`, saturating at `u64::MAX`
+/// (unreachable in practice; keeps the closure total).
+fn elapsed_us(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ok_response(
     decision: hydra_core::Decision,
@@ -1724,7 +1777,8 @@ fn ok_response(
     llm_reason: &str,
     action_hash: Option<String>,
     rule_set_hash: &str,
-    latency_us: u64,
+    evaluation_latency_us: u64,
+    response_latency_us: u64,
     run_id: Option<String>,
     trace_id: Option<&str>,
     dry_run: bool,
@@ -1737,7 +1791,8 @@ fn ok_response(
         llm_reason: llm_reason.to_owned(),
         action_hash,
         rule_set_hash: rule_set_hash.to_owned(),
-        latency_us,
+        evaluation_latency_us,
+        response_latency_us,
         trace_id: trace_id.map(str::to_owned),
         run_id,
         dry_run,
