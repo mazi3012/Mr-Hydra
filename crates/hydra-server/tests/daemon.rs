@@ -975,3 +975,65 @@ async fn chaos_kill_panic_returns_200_commits_event_and_daemon_survives() {
     assert_eq!(decision_of(&ok), "allow", "post-panic payment: {}", ok.body);
     daemon.stop();
 }
+
+/// Latency split (Fix 1): the response carries `evaluation_latency_us`
+/// (the G2 figure, frozen pre-commit and equal to the signed
+/// `decision_recorded.latency_us`) and `response_latency_us`
+/// (end-to-end, >= evaluation); the legacy `latency_us` key is gone
+/// from the wire. An idempotent replay returns the *recorded*
+/// evaluation value, identical to the first response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn latency_split_evaluation_vs_response_and_replay_returns_recorded() {
+    let daemon = start_daemon("latency-split").await;
+    let first = post_payment(daemon.addr, "latency-split-1", 100).await;
+    assert_eq!(first.status, 200, "first must succeed: {}", first.body);
+    assert_eq!(decision_of(&first), "allow", "first: {}", first.body);
+    let first_json = first.json();
+    assert!(
+        first_json.get("latency_us").is_none(),
+        "legacy latency_us must not be on the wire: {}",
+        first.body
+    );
+    let evaluation_us = first_json["evaluation_latency_us"]
+        .as_u64()
+        .expect("evaluation_latency_us must be present");
+    let response_us = first_json["response_latency_us"]
+        .as_u64()
+        .expect("response_latency_us must be present");
+    assert!(
+        response_us >= evaluation_us,
+        "response latency must cover evaluation latency ({response_us} >= {evaluation_us})"
+    );
+    let run_id = run_id_of(&first);
+
+    // The signed log carries the same evaluation figure.
+    let signed_latency_us = {
+        let store = daemon.state.store.lock().await;
+        let events = store.read_all().expect("read_all");
+        let mut found = None;
+        for ev in &events {
+            let body = parse_event_body(&ev.body).expect("stored body parses");
+            if body.kind == "decision_recorded" && body.run_id.as_deref() == Some(run_id.as_str()) {
+                found = body.data.get("latency_us").and_then(Value::as_u64);
+            }
+        }
+        found.expect("decision_recorded.latency_us must be stored")
+    };
+    assert_eq!(
+        signed_latency_us, evaluation_us,
+        "response evaluation_latency_us must equal the signed latency_us"
+    );
+
+    // Idempotent replay: same request_id + payload returns the
+    // recorded evaluation latency verbatim, not a fresh measurement.
+    let replay = post_payment(daemon.addr, "latency-split-1", 100).await;
+    assert_eq!(replay.status, 200, "replay must succeed: {}", replay.body);
+    assert_eq!(run_id_of(&replay), run_id, "replay must return same run");
+    assert_eq!(
+        replay.json()["evaluation_latency_us"].as_u64(),
+        Some(evaluation_us),
+        "replay must return the recorded evaluation latency: {}",
+        replay.body
+    );
+    daemon.stop();
+}

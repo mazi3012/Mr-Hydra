@@ -592,7 +592,10 @@ pub struct DecisionAppend {
     pub llm_reason: String,
     /// Rule-set hash at decision time.
     pub rule_set_hash: String,
-    /// Evaluation latency, microseconds.
+    /// Policy-evaluation latency, microseconds (stored as the signed
+    /// `decision_recorded.latency_us`; callers freeze it after the cap
+    /// verdict, immediately before the append — never end-to-end
+    /// handler time).
     pub latency_us: u64,
     /// Action hash (= payload hash).
     pub action_hash: String,
