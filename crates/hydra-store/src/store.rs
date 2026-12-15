@@ -170,8 +170,11 @@ impl EventStore {
     ///
     /// # Errors
     /// Returns [`StoreError::Locked`] if another writer holds the lock,
-    /// [`StoreError::InvalidStoredEvent`] on a corrupt body, and
-    /// [`StoreError::Replay`] on an illegal stored transition.
+    /// [`StoreError::InvalidStoredEvent`] on a corrupt body,
+    /// [`StoreError::Replay`] on an illegal stored transition, and a
+    /// head-checkpoint error when the signed checkpoint is missing,
+    /// invalid, or names no event in the replayed log (fail closed
+    /// against tail-truncation laundering, P3b).
     pub fn open(options: StoreOptions) -> Result<Self, StoreError> {
         if let Some(parent) = options.db_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -195,6 +198,20 @@ impl EventStore {
             apply_event(&mut state, &body)?;
             tail_hash = Some(stored.hash.clone());
         }
+        // Fail closed on a truncated/diverged log BEFORE any append
+        // can launder it: the signed head checkpoint must name a
+        // valid ancestor (or the tail itself) of the replayed log.
+        // A head ahead of the tail (or naming a foreign hash) is
+        // tail truncation; a missing/malformed/badly-signed head over
+        // a non-empty log is indistinguishable from truncation. The
+        // documented DB-ahead-of-checkpoint crash window (head at a
+        // valid ancestor after a kill between commit and checkpoint)
+        // stays openable: the next append re-advances the head.
+        // Against the pre-fix behaviour this closes the P3b finding:
+        // `hydra log verify` detected the truncation, but the daemon
+        // opened, appended, and rewrote the head, turning a caught
+        // failure green.
+        check_head_against_tail(&options, &events)?;
         // Materialize the derived tables from replay so they can never
         // drift from the log (they are rebuildable by definition, §4.8).
         sync_derived_tables(&mut conn, &state)?;
@@ -439,6 +456,54 @@ fn read_all_events(conn: &Connection) -> Result<Vec<StoredEvent>, StoreError> {
         out.push(row?);
     }
     Ok(out)
+}
+
+/// Fail-closed head-vs-tail check at open (closes the P3b
+/// tail-truncation laundering path): before the writer accepts any
+/// append, the signed `head_path` checkpoint must verify and name an
+/// event that is actually in the replayed log — the tail itself, or a
+/// valid ancestor when a crash landed between a DB commit and its
+/// checkpoint write (the documented window; the next append
+/// re-advances the head). Everything else refuses the open:
+///
+/// - missing/malformed/badly-signed checkpoint over a non-empty log
+///   (whoever truncates the tail can also delete the head; tolerating
+///   a missing head would launder the truncation in one append);
+/// - checkpoint seq ahead of the tail (tail truncation), seq naming
+///   no stored event, or hash differing from the stored event at
+///   that seq (diverged/forged log);
+/// - checkpoint present over an empty log (matches `log verify`).
+///
+/// A fresh store (empty log, no checkpoint yet) opens normally.
+/// `log verify` keeps its stricter tail-equality check; this is the
+/// open-time anti-laundering guard only.
+fn check_head_against_tail(
+    options: &StoreOptions,
+    events: &[StoredEvent],
+) -> Result<(), StoreError> {
+    let head = match head::read_checkpoint(&options.head_path, &options.signing.verifying_key()) {
+        Ok(head) => head,
+        Err(StoreError::HeadMissing { .. }) if events.is_empty() => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if events.is_empty() {
+        return Err(message(format!(
+            "refusing to open store: head checkpoint names seq {} but the log is empty (fail closed, PRD §4.8)",
+            head.seq
+        )));
+    }
+    match events.iter().find(|e| e.seq == head.seq) {
+        Some(event) if event.hash == head.hash => Ok(()),
+        Some(event) => Err(message(format!(
+            "refusing to open store: head checkpoint (seq {}, hash {}) does not match stored event at seq {} (hash {}) — log diverged or was tampered (fail closed, PRD §4.8)",
+            head.seq, head.hash, event.seq, event.hash
+        ))),
+        None => Err(message(format!(
+            "refusing to open store: head checkpoint names seq {} but the log tail is seq {} — tail truncated or checkpoint forged (fail closed, PRD §4.8)",
+            head.seq,
+            events.last().map_or(0, |e| e.seq)
+        ))),
+    }
 }
 
 /// Replace the derived `runs`/`reservations` contents with `state`
