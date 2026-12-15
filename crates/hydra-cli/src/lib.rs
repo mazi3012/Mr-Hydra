@@ -113,13 +113,13 @@ pub enum Command {
     /// decision as JSON and exits 0 allow / 1 deny / 2 error /
     /// 3 needs approval. Writes no log entry and reserves no cap;
     /// caps are evaluated statically against the action's own amount
-    /// (§4.7) unless `--db` is passed (live store: Phase 3/4).
+    /// unless `--db` is passed, which uses the live store.
     Check {
         /// Path to the action JSON file (`{request_id, type, params}`).
         #[arg(value_name = "ACTION_JSON")]
         action: PathBuf,
-        /// Live SQLite store for transactional cap checks (§4.7).
-        /// Parsed but not yet implemented — fails closed with exit 2.
+        /// Live SQLite store for transactional cap checks. Records the
+        /// run and checks caps against live totals.
         #[arg(long, value_name = "PATH")]
         db: Option<PathBuf>,
     },
@@ -130,26 +130,26 @@ pub enum Command {
         #[arg(value_name = "TESTS_YAML")]
         tests: PathBuf,
     },
-    /// Start the HTTP daemon (§4.12).
+    /// Start the HTTP daemon.
     Serve {
-        /// Enable chaos endpoints (§4.12, Phase 6 tooling).
+        /// Enable fault-injection endpoints for testing.
         #[arg(long)]
         chaos: bool,
         /// Allow binding a non-loopback `listen` address over
-        /// plaintext HTTP (§4.11; refused by default).
+        /// plaintext HTTP (refused by default).
         #[arg(long)]
         allow_insecure_listen: bool,
     },
-    /// Record a human approval (§4.12).
+    /// Record a human approval.
     Approve {
         /// Run id to approve.
         #[arg(value_name = "RUN_ID")]
         run_id: String,
-        /// Expected `action_hash` (§4.12: required, must match).
+        /// Expected `action_hash` (required, must match).
         #[arg(long, value_name = "HASH")]
         hash: String,
     },
-    /// Record a human rejection (§4.12).
+    /// Record a human rejection.
     Reject {
         /// Run id to reject.
         #[arg(value_name = "RUN_ID")]
@@ -158,7 +158,7 @@ pub enum Command {
         #[arg(long, value_name = "TEXT")]
         note: Option<String>,
     },
-    /// Settle a `needs_reconciliation` run (§4.12).
+    /// Settle a run whose outcome is unknown.
     Resolve {
         /// Run id to resolve.
         #[arg(value_name = "RUN_ID")]
@@ -170,7 +170,7 @@ pub enum Command {
         #[arg(long, value_name = "TEXT")]
         note: String,
     },
-    /// Submit a workflow to the daemon (Phase 7 — not yet built).
+    /// Submit a workflow to the daemon.
     Run {
         /// Path to the workflow YAML file.
         #[arg(value_name = "WORKFLOW_YAML")]
@@ -182,7 +182,7 @@ pub enum Command {
     /// `data_dir` (see `--config`/`data_dir:`). With `-f`, follows new
     /// events until interrupted. `hydra log verify` checks the full
     /// hash chain, every Ed25519 signature, and the signed
-    /// `head_path` checkpoint (PRD §4.8/§4.12).
+    /// `head_path` checkpoint.
     Log {
         /// Follow new events (polling tail) until interrupted.
         #[arg(short = 'f', long)]
@@ -193,15 +193,15 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<LogCommand>,
     },
-    /// Telegram operator control plane (§4.14, Phase 8.1): terminal
-    /// setup (`setup`), test message (`test`), and configuration
-    /// report (`status`). Read-only chat surface; approvals arrive
-    /// in Phase 8.2.
+    /// Telegram operator control plane: terminal setup (`setup`),
+    /// test message (`test`), and configuration report (`status`).
+    /// In chat you can check status, approve or reject pending runs,
+    /// and settle runs with an unknown outcome.
     Telegram {
         #[command(subcommand)]
         action: TelegramCommand,
     },
-    /// Inject a worker panic/crash (requires `serve --chaos`, §4.12).
+    /// Inject a worker panic/crash (requires `serve --chaos`).
     Kill {
         /// Worker name to fault.
         #[arg(value_name = "WORKER")]
@@ -790,7 +790,7 @@ fn cmd_check_stateful(
         Ok(action) => {
             if !registry.contains(action.action_type()) {
                 return Err(msg(format!(
-                    "unregistered action type {:?} (unknown_action §4.6 step 1); \
+                    "unregistered action type {:?} (unknown_action); \
                      refusing to record a run for an unknown type via `check --db` \
                      (stateless check reports this deny without writing)",
                     action.action_type()
@@ -1413,15 +1413,6 @@ fn cmd_run(config_path: &Path, workflow_path: &Path) -> Result<u8, CliError> {
     })
 }
 
-/// Fail-closed stub for commands owned by later phases (PRD §0).
-#[allow(dead_code)]
-fn unimplemented(command: &str, phase: &str) -> CliError {
-    msg(format!(
-        "`hydra {command}` is not implemented yet (lands in {phase}, PRD §5); \
-         exiting 2 with no side effects"
-    ))
-}
-
 /// Map a sanitized [`hydra_server::telegram::TelegramError`] to a CLI
 /// error. The variant text never contains the bot token (§4.14).
 fn telegram_cli_error(e: hydra_server::telegram::TelegramError) -> CliError {
@@ -1476,7 +1467,7 @@ fn prompt_secret_no_echo(prompt: &str) -> Result<String, CliError> {
 
 /// Test message sent by `hydra telegram setup` / `test` (§4.14).
 const TELEGRAM_TEST_MESSAGE: &str = "Hydra connected. Send /status, /runs, or /run <run_id> here. \
-Approvals from chat arrive in a later step.";
+Approvals and resolutions work here too — try /pending.";
 
 fn telegram_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()

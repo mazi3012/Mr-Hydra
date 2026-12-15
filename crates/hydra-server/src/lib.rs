@@ -1689,7 +1689,7 @@ pub async fn serve_with_tick(
         if !allow_insecure_listen {
             return Err(ServerError::Message(format!(
                 "refusing to bind non-loopback {addr} over plaintext HTTP without \
-                 --allow-insecure-listen (§4.11)"
+                 --allow-insecure-listen"
             )));
         }
     }

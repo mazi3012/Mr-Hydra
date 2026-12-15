@@ -33,7 +33,9 @@ pub enum LlmError {
     Http { status: u16, detail: String },
     #[error("llm response was malformed: {0}")]
     Malformed(String),
-    #[error("llm api key env var {0:?} is not set (loaded at startup, §4.2); refusing to build the adapter")]
+    #[error(
+        "llm api key env var {0:?} is not set (loaded at startup); refusing to build the adapter"
+    )]
     SecretEnvMissing(String),
 }
 
