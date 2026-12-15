@@ -114,7 +114,7 @@ hydra telegram setup       # no-echo token prompt; send /start to the bot when a
 hydra telegram status      # bot username + owner chat id (exit 2 when unconfigured)
 ```
 
-After that, `/pending` lists approvals with single-use Approve/Reject buttons, `/resolve` settles unknown-outcome runs, and proactive alerts arrive on `needs_approval` / `dead_letter` / `needs_reconciliation` — always carrying the run id and action hash so you verify *what* you are approving before tapping. Only the allowlisted owner chat is obeyed; strangers are ignored with zero state change, and tokens sent over chat are ignored by design. Nothing else can be mutated from chat: no workflow starts, no actions, no `hydra kill`, no config edits.
+After that, `/pending` lists approvals with single-use Approve/Reject buttons, `/resolve` settles unknown-outcome runs, and proactive alerts arrive on `needs_approval` / `dead_letter` / `needs_reconciliation` — always carrying the run id and action hash so you verify *what* you are approving before tapping. Approval alerts carry the same one-tap Approve/Reject buttons, so the common path needs no typing at all. The bot also registers a browsable command menu (the "/" list next to the chat input) and a persistent Status / Pending / Runs shortcut keyboard, so commands are discoverable without memorizing them. Only the allowlisted owner chat is obeyed; strangers are ignored with zero state change, and tokens sent over chat are ignored by design. Nothing else can be mutated from chat: no workflow starts, no actions, no `hydra kill`, no config edits.
 
 ## Docker
 

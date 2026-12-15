@@ -104,6 +104,25 @@ pub enum TelegramError {
     State(String),
 }
 
+/// True when `e` is a permanent Bot API rejection (HTTP 4xx):
+/// the same request would fail identically forever (malformed
+/// text/markup, bad chat id, ...). Such an alert is a poison pill
+/// for the cursor — see the skip in [`run_alert_pass`]. Transient
+/// failures (5xx, transport, unreadable body) return false and
+/// keep the retry-next-tick doctrine.
+fn is_permanent_api_error(e: &TelegramError) -> bool {
+    let TelegramError::Api(msg) = e else {
+        return false;
+    };
+    let Some(code) = msg
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.trim().parse::<u16>().ok())
+    else {
+        return false;
+    };
+    (400..500).contains(&code)
+}
+
 fn transport(e: reqwest::Error) -> TelegramError {
     // `reqwest::Error` Display can embed the full URL (with the bot
     // token) for URL-bearing errors — keep only the boolean kind.
@@ -662,6 +681,18 @@ impl BotClient {
             .await?;
         Ok(())
     }
+
+    /// `setMyCommands`: register the bot's "/" menu (the browsable
+    /// command list next to the chat input). Stored server-side by
+    /// Telegram per bot; re-registering identical commands is a
+    /// no-op success, so callers do it once at startup. Best-effort
+    /// UX only — failure never affects polling or alerts.
+    pub async fn set_my_commands(&self, commands: &[Value]) -> Result<(), TelegramError> {
+        let query = [("commands", Value::Array(commands.to_vec()).to_string())];
+        self.call("setMyCommands", &query, Duration::from_secs(15))
+            .await?;
+        Ok(())
+    }
 }
 
 /// Strip control characters and truncate to `max_chars` for plain-text
@@ -698,11 +729,69 @@ Commands:\n\
 /reject <run_id> [note] \u{2014} reject a pending run\n\
 /resolve <run_id> succeeded|failed <note> \u{2014} settle a needs_reconciliation run\n\
 /help \u{2014} this text\n\
-Hydra cannot start workflows or submit actions from chat.";
+Tip: tap the menu button (bottom-left) to browse commands, or use the\n\
+Status / Pending / Runs buttons above the input. Hydra cannot start\n\
+workflows or submit actions from chat.";
 
 /// Generic refusal for unsupported commands (owner chat only).
 pub const NOT_SUPPORTED_TEXT: &str = "Not supported. Hydra chat handles only: \
 /status, /runs, /run <run_id>, /pending, /approve, /reject, /resolve, /help.";
+
+/// The bot's command list for Telegram's built-in "/" menu next to
+/// the chat input (registered via `setMyCommands` at startup — see
+/// [`BotClient::set_my_commands`]). Descriptions are short, plain,
+/// and state each command's argument shape honestly.
+#[must_use]
+pub fn bot_commands() -> Vec<Value> {
+    vec![
+        json!({"command": "help", "description": "Show commands and how Hydra chat works"}),
+        json!({"command": "status", "description": "Daemon reachability, log head, counts needing attention"}),
+        json!({"command": "pending", "description": "Runs awaiting approval, with Approve/Reject buttons"}),
+        json!({"command": "runs", "description": "Recent runs, pending first"}),
+        json!({"command": "run", "description": "One run's details: /run <run_id>"}),
+        json!({"command": "approve", "description": "Approve: /approve <run_id> <action_hash>"}),
+        json!({"command": "reject", "description": "Reject: /reject <run_id> [note]"}),
+        json!({"command": "resolve", "description": "Settle a stuck run: /resolve <run_id> succeeded|failed <note>"}),
+    ]
+}
+
+/// Labels of the persistent reply keyboard (one-tap shortcut buttons
+/// shown above the chat input). Tapping a button sends its label as
+/// a normal owner message, so `handle_message` routes these exact
+/// strings to the matching read-only views.
+pub const KEYBOARD_STATUS: &str = "Status";
+pub const KEYBOARD_PENDING: &str = "Pending";
+pub const KEYBOARD_RUNS: &str = "Runs";
+
+/// The persistent reply-keyboard markup attached to /start, /help,
+/// and /status replies. Mutating commands deliberately have NO
+/// reply-keyboard button: Approve/Reject stay on nonce-bound inline
+/// buttons (hash-fenced, single-use) so a stray tap can never act.
+#[must_use]
+pub fn main_keyboard_markup() -> Value {
+    json!({
+        "keyboard": [[
+            {"text": KEYBOARD_STATUS},
+            {"text": KEYBOARD_PENDING},
+            {"text": KEYBOARD_RUNS},
+        ]],
+        "resize_keyboard": true,
+        "is_persistent": true,
+    })
+}
+
+/// Inline Approve/Reject button row for one pending run, shared by
+/// `/pending` and approval alerts. `callback_data` carries fresh
+/// single-use nonces bound server-side to `{run_id, action_hash}`
+/// (see [`NonceRegistry`]); the full hash stays visible in the
+/// message text so the owner verifies before tapping.
+fn approval_buttons_keyboard(nonces: &NonceRegistry, run_id: &str, hash: &str) -> Value {
+    let (approve_nonce, reject_nonce) = nonces.issue(run_id, hash);
+    json!({"inline_keyboard": [[
+        {"text": "\u{2713} Approve", "callback_data": format!("v1|a|{approve_nonce}")},
+        {"text": "\u{2717} Reject", "callback_data": format!("v1|r|{reject_nonce}")},
+    ]]})
+}
 
 /// A mutating effect the poll loop must execute under the store
 /// lock through the shared §4.11 cores (Phase 8.2). The router is
@@ -743,6 +832,14 @@ pub enum Action {
         /// `reply_markup` JSON: one button row per pending run.
         markup: Value,
     },
+    /// Reply with the persistent reply keyboard attached
+    /// (/start, /help, /status): read-only views plus one-tap
+    /// shortcut buttons above the input.
+    ReplyWithKeyboard {
+        text: String,
+        /// `reply_markup` JSON (see [`main_keyboard_markup`]).
+        markup: Value,
+    },
     /// Execute a mutating command through the shared §4.11 cores,
     /// then reply with the rendered outcome.
     Mutate(MutatingEffect),
@@ -774,7 +871,11 @@ struct NonceBinding {
 
 impl NonceRegistry {
     /// Mint a fresh approve/reject nonce pair for one pending run.
-    fn issue(&self, run_id: &str, action_hash: &str) -> (String, String) {
+    ///
+    /// Public so embedding/test code can render buttons exactly like
+    /// the daemon does (`/pending`, approval alerts); the nonces
+    /// remain single-use regardless of who minted them.
+    pub fn issue(&self, run_id: &str, action_hash: &str) -> (String, String) {
         let mut map = self.inner.lock().expect("nonce registry lock");
         // Bound growth: a forgotten `/pending` render must not leak
         // unboundedly. Expunging everything is safe — worst case a
@@ -868,14 +969,30 @@ pub fn handle_message(
     if text.is_empty() {
         return Action::Ignore;
     }
+    // Reply-keyboard button taps arrive as plain owner text (the
+    // label IS the command); map them onto the slash commands and
+    // fall through to the same read-only renders. Slash-less text
+    // that matches no button keeps the generic refusal.
+    let text = match text {
+        KEYBOARD_STATUS => "/status",
+        KEYBOARD_PENDING => "/pending",
+        KEYBOARD_RUNS => "/runs",
+        other => other,
+    };
     let mut parts = text.split_whitespace();
     let command = parts.next().unwrap_or_default();
     // Strip a `@BotName` suffix (`/status@myhydrabot`); groups are
     // already ignored above, so this is purely defensive.
     let command = command.split('@').next().unwrap_or(command);
     match command {
-        "/start" | "/help" => Action::Reply(HELP_TEXT.to_owned()),
-        "/status" => Action::Reply(render_status(store, head_seq, verify_ok)),
+        "/start" | "/help" => Action::ReplyWithKeyboard {
+            text: HELP_TEXT.to_owned(),
+            markup: main_keyboard_markup(),
+        },
+        "/status" => Action::ReplyWithKeyboard {
+            text: render_status(store, head_seq, verify_ok),
+            markup: main_keyboard_markup(),
+        },
         "/runs" => Action::Reply(render_runs(store)),
         "/run" => match parts.next() {
             Some(run_id) => Action::Reply(render_run(store, run_id)),
@@ -968,11 +1085,8 @@ fn render_pending(store: &EventStore, nonces: &NonceRegistry) -> Action {
             sanitize(run_id, 64),
             sanitize(hash, 64)
         ));
-        let (approve_nonce, reject_nonce) = nonces.issue(run_id, hash);
-        keyboard.push(json!([
-            {"text": "\u{2713} Approve", "callback_data": format!("v1|a|{approve_nonce}")},
-            {"text": "\u{2717} Reject", "callback_data": format!("v1|r|{reject_nonce}")},
-        ]));
+        let row = approval_buttons_keyboard(nonces, run_id, hash);
+        keyboard.push(row["inline_keyboard"][0].clone());
     }
     Action::ReplyWithButtons {
         text: sanitize(&text, 2000),
@@ -1370,6 +1484,13 @@ pub async fn run_poll_loop(state: Arc<DaemonState>, cfg: PollLoopConfig) {
         "telegram: polling enabled for owner chat {} (timeout {}s, resume offset {})",
         cfg.owner_chat_id, cfg.poll_timeout_secs, offset
     );
+    // Register the browsable "/" command menu once per boot. Stored
+    // server-side by Telegram; a failure here is UX-only and must
+    // never affect polling (the owner still has /help + keyboard).
+    match cfg.client.set_my_commands(&bot_commands()).await {
+        Ok(()) => info!("telegram: command menu registered (setMyCommands)"),
+        Err(e) => warn!("telegram: setMyCommands failed: {e}; command menu unavailable"),
+    }
     loop {
         let (batch, max_id) = match cfg.client.get_updates(offset, cfg.poll_timeout_secs).await {
             Ok(pair) => pair,
@@ -1429,6 +1550,12 @@ enum LoopOutcome {
         text: String,
         markup: Value,
     },
+    ReplyKeyboard {
+        update_id: i64,
+        chat_id: i64,
+        text: String,
+        markup: Value,
+    },
     CallbackDone {
         update_id: i64,
         chat_id: i64,
@@ -1482,6 +1609,12 @@ async fn decide_one(
             text,
         },
         Action::ReplyWithButtons { text, markup } => LoopOutcome::ReplyButtons {
+            update_id: update_id_of(update),
+            chat_id: owner_only_chat(cfg, update),
+            text,
+            markup,
+        },
+        Action::ReplyWithKeyboard { text, markup } => LoopOutcome::ReplyKeyboard {
             update_id: update_id_of(update),
             chat_id: owner_only_chat(cfg, update),
             text,
@@ -1557,6 +1690,19 @@ async fn deliver(cfg: &PollLoopConfig, outcome: &LoopOutcome) {
                 .await
             {
                 warn!("telegram: buttons reply to update {update_id} failed: {e}");
+            }
+        }
+        LoopOutcome::ReplyKeyboard {
+            update_id,
+            chat_id,
+            text,
+            markup,
+        } => {
+            if let Err(e) = client
+                .send_message_with_markup(*chat_id, text, markup)
+                .await
+            {
+                warn!("telegram: keyboard reply to update {update_id} failed: {e}");
             }
         }
         LoopOutcome::CallbackDone {
@@ -1653,7 +1799,7 @@ pub fn render_alert(alert: &AlertEvent) -> String {
             sanitize(
                 &format!(
                     "Hydra alert: run {run_id} needs approval (hash {hash}, \
-                     expires {expires}). Approve: /approve {run_id} {hash}"
+                     expires {expires}). Approve with the buttons below, or: /approve {run_id} {hash}"
                 ),
                 500,
             )
@@ -1665,7 +1811,7 @@ pub fn render_alert(alert: &AlertEvent) -> String {
         AlertKind::NeedsReconciliation => sanitize(
             &format!(
                 "Hydra alert: run {run_id} needs_reconciliation. \
-                 Resolve: /resolve {run_id} succeeded|failed <note>"
+                 Resolve: /resolve {run_id} succeeded|failed (note required)"
             ),
             500,
         ),
@@ -1734,13 +1880,31 @@ where
     F: FnOnce(i64) -> RF,
     RF: std::future::Future<Output = Result<Vec<hydra_store::StoredEvent>, TelegramError>>,
     G: Fn(AlertEvent) -> DF,
-    DF: std::future::Future<Output = Result<(), TelegramError>>,
+    DF: std::future::Future<Output = Result<(String, Option<Value>), TelegramError>>,
 {
     let events = read_events(start_cursor).await?;
     let (alerts, tail) = scan_alerts(&events, start_cursor);
     let mut cursor = start_cursor;
     for (seq, alert) in alerts {
-        deliver(alert).await?;
+        match deliver(alert).await {
+            Ok(_delivery) => {}
+            Err(e) if is_permanent_api_error(&e) => {
+                // Poison guard: a permanently-rejected alert (e.g.
+                // malformed text) must not wedge the cursor forever —
+                // the same alert would fail identically every tick and
+                // block every later alert. Skip past it loudly;
+                // delivery is post-commit and best-effort (§4.14), so
+                // one lost alert beats a silently dead watcher. The
+                // cursor still advances below, exactly like a
+                // delivered alert. Transient failures (5xx/transport)
+                // surface and retry next tick as before.
+                warn!(
+                    "telegram: alert at seq {seq} permanently rejected ({e}); skipping it so\
+                     later alerts are not blocked"
+                );
+            }
+            Err(e) => return Err(e),
+        }
         cursor = seq.max(cursor);
         if let Err(e) = persist_alert_cursor(data_dir, cursor) {
             warn!("telegram: {e}; alert cursor not persisted (may re-alert after restart)");
@@ -1781,6 +1945,7 @@ pub async fn run_alert_watcher(state: Arc<DaemonState>, cfg: PollLoopConfig) {
     loop {
         interval.tick().await;
         let client = cfg.client.clone();
+        let nonces = cfg.nonces.clone();
         let owner = cfg.owner_chat_id;
         let data_dir = cfg.data_dir.clone();
         let store_state = state.clone();
@@ -1802,9 +1967,28 @@ pub async fn run_alert_watcher(state: Arc<DaemonState>, cfg: PollLoopConfig) {
             },
             move |alert: AlertEvent| {
                 let client = client.clone();
+                let nonces = nonces.clone();
                 async move {
                     let text = render_alert(&alert);
-                    client.send_message(owner, &text).await
+                    // Approval alerts carry one-tap Approve/Reject
+                    // buttons bound to this run's hash (same nonce
+                    // contract as /pending); other alerts are text.
+                    let markup = match alert.kind {
+                        AlertKind::NeedsApproval => alert
+                            .action_hash
+                            .as_deref()
+                            .map(|hash| approval_buttons_keyboard(&nonces, &alert.run_id, hash)),
+                        _ => None,
+                    };
+                    match &markup {
+                        Some(markup) => {
+                            client
+                                .send_message_with_markup(owner, &text, markup)
+                                .await?;
+                        }
+                        None => client.send_message(owner, &text).await?,
+                    }
+                    Ok((text, markup))
                 }
             },
         )

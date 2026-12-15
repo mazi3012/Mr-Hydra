@@ -2,6 +2,17 @@
 
 All notable changes to Mr Hydra are documented here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for the `hydra` binary and the `/v1` HTTP API.
 
+## [Unreleased]
+
+### Added
+
+- **Telegram command menu:** the daemon registers a browsable "/" command list (`setMyCommands`) at startup, plus a persistent Status / Pending / Runs reply keyboard attached to `/start`, `/help`, and `/status` replies — commands are discoverable in the client instead of memorized. Keyboard taps route to the same read-only views; mutating actions stay on hash-fenced, nonce-bound inline buttons only.
+- **Telegram approval alerts with buttons:** `needs_approval` alerts now carry one-tap Approve/Reject buttons bound to the run's action hash (same single-use nonce contract as `/pending`), and alert text no longer uses raw `<...>` placeholders.
+
+### Fixed
+
+- **Telegram alert cursor could wedge:** a permanently rejected alert (HTTP 4xx, e.g. malformed text) no longer blocks the alert cursor forever. Transient delivery failures (5xx/transport) still retry next tick; permanent rejections are skipped with a loud log so later alerts always flow.
+
 ## [1.0.0] — 2026-12-15
 
 First stable release: a single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions.
