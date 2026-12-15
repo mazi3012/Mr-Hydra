@@ -1,0 +1,1 @@
+{"request_id": "x", "type": "payment.create", "params": {"amount_minor": 1.5, "currency": "INR", "vendor": "Acme"}}

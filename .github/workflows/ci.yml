@@ -26,3 +26,30 @@ jobs:
 
       - name: cargo test
         run: cargo test --all-features
+
+  # Phase 9.2: fuzz targets are a separate workspace (nightly +
+  # libFuzzer for real campaigns — see fuzz/README.md). CI smokes them
+  # on stable: builds every target as a plain replay binary and runs
+  # the checked-in seed corpus through each, so a panic on a known
+  # seed fails the build. Real coverage-guided campaigns are run
+  # manually with `cargo +nightly fuzz run <target>`.
+  fuzz-smoke:
+    name: fuzz seed replay (Phase 9.2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build fuzz targets (stable replay binaries)
+        working-directory: fuzz
+        run: cargo build
+
+      - name: Replay seed corpus through every target
+        working-directory: fuzz
+        run: |
+          for target in action_json hydra_config rules_yaml agt_yaml testfile_yaml workflow_yaml; do
+            echo "== $target =="
+            ./target/debug/$target corpus/$target/*
+          done

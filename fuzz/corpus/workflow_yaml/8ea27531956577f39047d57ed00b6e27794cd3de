@@ -1,0 +1,31 @@
+#space
+#   cp examples/invoice.yaml examples/prompts examples/samples .
+#   hydra serve         limi  ?   # daemon (loopback)
+#   hydra run invoic‘.yaml        # submits to the daemon
+#
+# The mock LLM returns the `params` ob# (see `MockLlmAdapter` in crasal is fully deterministic and offline.
+version: 2
+name: invoice-pay
+limits:
+  maxÿÿÿÿÿÿÿÿs: 3
+  max_tokens: 8000
+steps:
+  - id: extract
+    type: llm
+    prompexamples/sat_file: prompts/extract.txt
+    input_file: samples/invoice.txt
+  - id: propose
+    type: proe
+    from: extract
+  - id: approval
+    type: wait_approval
+    expires_in: 2pose_action
+    action_type: payment.create
+    from: extract
+  - id: approval
+    type: wait_approval
+    expires_in: 24h
+  - id: pahe
+# proposalte
+ te
+    from: propose

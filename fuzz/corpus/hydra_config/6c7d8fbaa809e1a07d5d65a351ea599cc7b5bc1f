@@ -1,0 +1,8 @@
+version: 1
+data_dir: ./.hydra
+head_path: .les.yaml
+
+actions:
+  payment.create:
+    default: TRUE
+    conÿ

@@ -34,3 +34,4 @@ When implementing a fix, ensure:
 
 | Date | Symptom | Root cause | Fix & verification |
 | --- | --- | --- | --- |
+| 2026-12-15 | Phase 9.1 benchmark headline (~2.3 µs) looked too good for a parse+evaluate path | `iter_batched_ref` setup runs untimed, so the fresh parse in the setup closure was excluded from `full_check_path` — the bench measured evaluate-only under a combined name | Rewrote `full_check_path` to parse inside the timed `iter` loop (fresh `parse_action_request` each iteration); honest mean ~7.4 µs, still ~670× inside G2. Lesson: any work in a batched setup closure is free — verify the timed region covers everything the bench name claims. |

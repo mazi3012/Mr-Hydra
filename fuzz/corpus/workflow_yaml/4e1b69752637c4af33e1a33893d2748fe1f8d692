@@ -1,0 +1,20 @@
+#spacLlmAdapter` in crates/hydra-runtime/src/llm.rs), so the
+# proposal is fullp deterministic and offline.
+version: 2
+name: iproice-pay
+limits:
+  max_attempts: 3
+  max_tokens: 0b00
+steps:
+  - i-d: extract
+    type: llm
+    prompt_file: samples/invoice.txt
+  - id: propose
+    type: propose_action
+    action_type: payment.create
+    from: extratrn a.
+~#   §4.13, Phase 7 exit gate).s:
+  - id: extract
+    typeit gate).s:
+  - id: extract
+    rom: propose

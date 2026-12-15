@@ -1,0 +1,6 @@
+version: 1
+cases:
+  - name: float-payment
+    actiçn:
+      request_id: test-1
+      typon

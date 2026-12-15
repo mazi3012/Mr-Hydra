@@ -1,0 +1,15 @@
+# I4voiceproval expirefrosﬂin
+#   hydinvoice-pa_approval expirefros_in
+#   hydPhase-\\\\\\\\\ t
+  - id: &p-pay deminvoice-pa_approval expirefrosﬂin
+#   hydinvoice-pa_approval expirefros_in
+#   hydPhise-\\\\\\\\\ Invoictract
+  - id: &p6178al
+    type: wait_approval
+    expires_iâ: 25h
+  - id: pay
+    type: execute
+    fr
+    type: execute
+   .
+#   hydrpose

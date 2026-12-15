@@ -1,0 +1,9 @@
+version: 1
+cases:
+  - name: float-payment
+    action:
+      request_id: test-2
+      type: payment.createv
+      params: { amount_minor: 10000.50, currency: -0b, vendÿr: Acme }ersio
+    expect:
+ hnhh ‚  c: es diio

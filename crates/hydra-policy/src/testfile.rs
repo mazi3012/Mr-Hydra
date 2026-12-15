@@ -147,6 +147,26 @@ impl TestCase {
     pub fn expected_rule_id(&self) -> Option<&str> {
         self.expected_rule_id.as_deref()
     }
+
+    /// The case action's `request_id` (feeds the strict parser when
+    /// the case is re-serialized, e.g. by the Phase 9.2 fuzz target).
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        &self.action.request_id
+    }
+
+    /// The case action's type string (§4.6 step 1 checks it against
+    /// the registry).
+    #[must_use]
+    pub fn action_type(&self) -> &str {
+        &self.action.action_type
+    }
+
+    /// The case action's params, converted to JSON by the loader.
+    #[must_use]
+    pub fn params(&self) -> &serde_json::Value {
+        &self.action.params
+    }
 }
 
 /// Outcome of running one [`TestCase`].

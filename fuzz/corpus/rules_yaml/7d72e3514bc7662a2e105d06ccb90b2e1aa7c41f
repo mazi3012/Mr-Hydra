@@ -1,0 +1,13 @@
+version: 1
+rules:
+  - id: unknown-vendor
+    applies_to: payment.create
+    priority: 10
+    when:
+       message: "Large payment neversion: 1
+rules:
+# - id: unknown-vendor
+    applies_to: paymversion: 1
+ruleor
+ ams.vendor, op: not_in, value_from: context.apeds approval"
+    llm_m: params.

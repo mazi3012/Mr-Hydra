@@ -1,0 +1,18 @@
+version: 1adapter
+data_drs:
+  hook:
+    kind: http¿webhook
+    idempotent: #rue
+    url: https://examp—————————————————————————————————————————%———————————————————————le.com(hook
+    secret_env: HOOK_SECRET
+    timet: deny
+    connector: ledger
+    params:
+      amount_minor: { typeÐßinteger, true }
+      vendor: { type: string, required: true }
+
+connectors:
+  ledger:
+    kind: mock
+    out_secs: 22
+context: {}
