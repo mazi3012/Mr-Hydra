@@ -1000,6 +1000,40 @@ async fn runs_list_admin_only_ordered_redacted_and_validated() {
         .clone();
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0]["run_id"], json!(pending_run));
+
+    // Many-runs regression (runs-list single-pass fix): with 60 runs
+    // seeded, the list still answers promptly and correctly. The old
+    // O(runs x events) rescan under the store lock stalled at scale
+    // (17k runs / 35k events soak); 60 runs catches a rescan
+    // regression without making CI slow.
+    for i in 0..60 {
+        let (status, body) = http_request(
+            addr,
+            "POST",
+            "/v1/actions",
+            Some(AGENT),
+            Some(&format!(
+                r#"{{"request_id":"bulk-{i}","type":"payment.create","params":{{"amount_minor":100,"currency":"INR","vendor":"Acme"}}}}"#
+            )),
+        )
+        .await;
+        assert_eq!(status, 200, "bulk seed {i}: {body}");
+    }
+    let started = std::time::Instant::now();
+    let (status, body) = http_request(addr, "GET", "/v1/runs?limit=200", Some(ADMIN), None).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "many-runs list: {body}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "runs list with 62 runs took {elapsed:?} (per-run rescan regression?)"
+    );
+    let all = serde_json::from_str::<Value>(&body).expect("json")["runs"]
+        .as_array()
+        .expect("runs")
+        .clone();
+    assert_eq!(all.len(), 62, "expected 2 + 60 runs: {body}");
+    assert!(all.iter().all(|r| r["created_at"].as_str().is_some()));
+    assert!(all.iter().all(|r| r["updated_at"].as_str().is_some()));
 }
 
 #[test]

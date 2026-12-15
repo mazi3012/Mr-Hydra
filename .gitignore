@@ -8,6 +8,20 @@ build/
 dist/
 /target
 
+# --- Hydra runtime data (never commit: tokens, signing key, DB) ---
+/.hydra/
+*.hydra/
+tokens.json
+signing_key.json
+telegram.json
+head.json
+state.db
+state.db-*
+*.db
+*.db-shm
+*.db-wal
+store.lock
+
 # --- ltm-power ---
 ltm/store/*.jsonl
 ltm/runtime/*

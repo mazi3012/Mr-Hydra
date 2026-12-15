@@ -30,6 +30,7 @@ use hydra_store::{
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -996,6 +997,10 @@ async fn get_runs(
         .read_all()
         .map_err(|e| server_err_to_response(ServerError::Store(e)))?;
     let runs = store.state().runs.clone();
+    // One pass over all events for every run (O(events + runs)). The
+    // previous per-run rescan was O(runs x events) under the store
+    // lock and stalled the daemon at scale (troubleshooting 2026-12-15).
+    let facts = run_facts_all(&events);
     let mut summaries: Vec<RunSummary> = Vec::new();
     for (run_id, rec) in &runs {
         if let Some(want) = filter {
@@ -1003,14 +1008,17 @@ async fn get_runs(
                 continue;
             }
         }
-        let (created_at, updated_at, action_hash) = run_event_facts(&events, run_id);
+        let empty = (None, None, None);
+        let (created_at, updated_at, action_hash) = facts.get(run_id).unwrap_or(&empty);
         summaries.push(RunSummary {
             run_id: run_id.clone(),
             state: run_state_str(rec.state).to_owned(),
             attempt: rec.attempt,
-            action_hash_prefix: action_hash.and_then(|h| h.get(..12).map(str::to_owned)),
-            created_at,
-            updated_at,
+            action_hash_prefix: action_hash
+                .as_deref()
+                .and_then(|h| h.get(..12).map(str::to_owned)),
+            created_at: created_at.clone(),
+            updated_at: updated_at.clone(),
         });
     }
     // Pending first, then most-recent first (`updated_at` is RFC
@@ -1045,33 +1053,35 @@ fn parse_run_state_filter(text: &str) -> Option<hydra_core::RunState> {
     })
 }
 
-/// First/last event timestamps and the decision `action_hash` for one
-/// run, projected from its stored events (the same scan pattern as
-/// [`find_decision`]). Unparseable events are skipped — the stored
-/// chain is shape-validated at write time, so this is belt-and-braces.
-fn run_event_facts(
-    events: &[hydra_store::StoredEvent],
-    run_id: &str,
-) -> (Option<String>, Option<String>, Option<String>) {
-    let mut created_at: Option<String> = None;
-    let mut updated_at: Option<String> = None;
-    let mut action_hash: Option<String> = None;
+/// First/last event timestamps and the decision `action_hash` for
+/// every run, projected from stored events in a **single pass**
+/// (O(events)). Unparseable events and events without a `run_id`
+/// are skipped — the stored chain is shape-validated at write time,
+/// so this is belt-and-braces. Semantics match the former per-run
+/// scan exactly: first-seen `ts` is `created_at`, last-seen is
+/// `updated_at`, first `decision_recorded` `action_hash` wins.
+/// Shared with the Telegram read-only projections (`telegram.rs`).
+pub(crate) type RunFacts = (Option<String>, Option<String>, Option<String>);
+
+pub(crate) fn run_facts_all(events: &[hydra_store::StoredEvent]) -> HashMap<String, RunFacts> {
+    let mut facts: HashMap<String, RunFacts> = HashMap::new();
     for ev in events {
         let Ok(body) = hydra_store::parse_event_body(&ev.body) else {
             continue;
         };
-        if body.run_id.as_deref() != Some(run_id) {
+        let Some(run_id) = body.run_id else {
             continue;
+        };
+        let entry = facts.entry(run_id).or_insert_with(|| (None, None, None));
+        if entry.0.is_none() {
+            entry.0 = Some(body.ts.clone());
         }
-        if created_at.is_none() {
-            created_at = Some(body.ts.clone());
-        }
-        updated_at = Some(body.ts.clone());
-        if body.kind == "decision_recorded" && action_hash.is_none() {
-            action_hash = body.action_hash.clone();
+        entry.1 = Some(body.ts.clone());
+        if body.kind == "decision_recorded" && entry.2.is_none() {
+            entry.2 = body.action_hash.clone();
         }
     }
-    (created_at, updated_at, action_hash)
+    facts
 }
 
 /// `GET /v1/runs/{run_id}` (agent or admin): current run state.
