@@ -305,3 +305,7 @@ Phase 9.3 finalizes the operator-facing docs (PRD §5 Phase 9.3), merged via PR 
 ## License
 
 FSL-1.1-ALv2 (Functional Source License 1.1, Apache-2.0 future license) — see [`LICENSE`](LICENSE), which also carries the Microsoft AGT (`agentmesh`, MIT) attribution.
+
+## Release (Phase 9.4 \u2014 in prep, decision `0007`)
+
+Version `1.0.0` (workspace). Merging the 9.4 prep publishes nothing: downloads appear only when the owner pushes the `v1.0.0` tag, which runs `.github/workflows/release.yml` (linux/amd64, linux/arm64, macOS arm64 tarballs with SHA-256 checksums, created on the same runners that build them). Container: `deploy/Dockerfile` (multi-stage, non-root `hydra` user, `/data` volume; publish the port on host loopback only \u2014 the daemon is plaintext-loopback by design, \u00a74.11).

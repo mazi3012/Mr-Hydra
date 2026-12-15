@@ -1145,7 +1145,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hydra-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "hydra-core",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "hydra-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "hydra-policy"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "agentmesh",
  "criterion",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "hydra-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "hydra-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "hydra-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "fs4",

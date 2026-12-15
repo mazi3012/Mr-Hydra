@@ -1,0 +1,64 @@
+name: Release
+
+# Phase 9.4 (PRD \u00a75, decision 0007): tag-triggered only. Pushing or
+# merging code never publishes anything \u2014 the owner creates the
+# `v1.0.0` tag (after PR review) to cut a release. Suggested flow:
+# merge the 9.4 prep PR, then `git tag v1.0.0 && git push origin v1.0.0`.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            artifact: hydra-linux-amd64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            artifact: hydra-linux-arm64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            artifact: hydra-macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary (locked)
+        run: cargo build --release --locked --target ${{ matrix.target }} -p hydra-cli
+      - name: Stage artifact + checksum
+        shell: bash
+        run: |
+          mkdir -p dist staging
+          cp target/${{ matrix.target }}/release/hydra dist/${{ matrix.artifact }}
+          (cd dist && shasum -a 256 ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256)
+          tar -czf staging/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }} ${{ matrix.artifact }}.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: staging/${{ matrix.artifact }}.tar.gz
+
+  publish:
+    name: publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create release with binaries + checksums
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*/*.tar.gz
+          generate_release_notes: true
