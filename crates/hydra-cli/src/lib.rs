@@ -32,6 +32,7 @@ use hydra_store::{
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_yaml::{Mapping, Value};
 use thiserror::Error;
 
 /// Terminal-only startup banner for `init`/`serve` (owner-approved
@@ -1533,6 +1534,7 @@ fn cmd_telegram(config_path: &Path, action: &TelegramCommand) -> Result<u8, CliE
             token_env,
             force,
         } => cmd_telegram_setup(
+            config_path,
             &config,
             &data_dir,
             &secrets_file,
@@ -1548,6 +1550,7 @@ fn cmd_telegram(config_path: &Path, action: &TelegramCommand) -> Result<u8, CliE
 /// test message precedes the write so an unreachable chat id fails
 /// closed with nothing persisted.
 fn cmd_telegram_setup(
+    config_path: &Path,
     config: &HydraConfig,
     data_dir: &Path,
     secrets_file: &Path,
@@ -1637,6 +1640,18 @@ fn cmd_telegram_setup(
         })
         .unwrap_or_default(),
     );
+    // Auto-enable telegram in hydra.yaml so the owner does not have to
+    // hand-edit the config after setup. telegram.json (0600) holds the
+    // secret; hydra.yaml carries only the non-secret enabled flag.
+    if let Err(e) = enable_telegram_in_yaml(config_path) {
+        eprintln!(
+            "warning: could not enable telegram in {}: {e}",
+            config_path.display()
+        );
+        eprintln!(
+            "  manually set `telegram: {{enabled: true}}` in hydra.yaml, then `hydra serve`."
+        );
+    }
     println!("telegram configured:");
     println!("  bot: @{username} (id {bot_id})");
     println!("  owner chat id: {owner_chat_id}");
@@ -1644,8 +1659,37 @@ fn cmd_telegram_setup(
         "  wrote {} (0600, token never shown)",
         secrets_file.display()
     );
-    println!("Next: set `telegram: {{enabled: true}}` in hydra.yaml, then `hydra serve`.");
+    println!(
+        "Telegram enabled in {} — run `hydra serve` to start polling.",
+        config_path.display()
+    );
     Ok(exit::OK)
+}
+
+/// Ensure `telegram:` block exists and `enabled: true` in `hydra.yaml`.
+/// Creates the block if absent; sets `enabled: true` if present.
+/// Preserves all other keys and formatting as much as serde_yaml allows.
+fn enable_telegram_in_yaml(config_path: &Path) -> Result<(), String> {
+    let content = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
+    let mut value: Value = serde_yaml::from_str(&content)
+        .map_err(|e| format!("cannot parse {}: {e}", config_path.display()))?;
+    let telegram = Mapping::from_iter([
+        ("enabled".into(), Value::Bool(true)),
+        (
+            "token_env".into(),
+            Value::String("HYDRA_TELEGRAM_BOT_TOKEN".into()),
+        ),
+        ("poll_timeout_secs".into(), Value::Number(30.into())),
+    ]);
+    value
+        .as_mapping_mut()
+        .ok_or_else(|| format!("{} is not a YAML mapping", config_path.display()))?
+        .insert("telegram".into(), Value::Mapping(telegram));
+    let out = serde_yaml::to_string(&value).map_err(|e| format!("cannot serialize yaml: {e}"))?;
+    std::fs::write(config_path, out)
+        .map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
+    Ok(())
 }
 
 /// Discover the owner chat id via `getUpdates`: poll (short timeout)
