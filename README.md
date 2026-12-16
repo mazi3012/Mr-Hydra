@@ -24,7 +24,7 @@ Download the prebuilt binary for your platform, verify its checksum, and install
 
 ```bash
 # Linux amd64
-curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-linux-amd64.tar.gz
+curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.1/hydra-linux-amd64.tar.gz
 curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-linux-amd64.tar.gz.sha256
 sha256sum -c hydra-linux-amd64.tar.gz.sha256   # should say OK
 tar -xzf hydra-linux-amd64.tar.gz
@@ -34,7 +34,7 @@ rm -f hydra-linux-amd64.tar.gz hydra-linux-amd64.tar.gz.sha256 hydra-linux-amd64
 
 ```bash
 # macOS arm64 (Apple Silicon)
-curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-macos-arm64.tar.gz
+curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.1/hydra-macos-arm64.tar.gz
 curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-macos-arm64.tar.gz.sha256
 sha256sum -c hydra-macos-arm64.tar.gz.sha256   # should say OK
 tar -xzf hydra-macos-arm64.tar.gz
