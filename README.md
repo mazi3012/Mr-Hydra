@@ -20,23 +20,23 @@ Tagged releases (`v1.0.0`) publish prebuilt tarballs (Linux amd64/arm64, macOS a
 
 ### Direct install from release (no Rust toolchain needed)
 
-Download the prebuilt binary for your platform, verify its checksum, and install to `/usr/local/bin`:
+Download the prebuilt binary for your platform, verify its checksum, and install to `/usr/local/bin`. **Always download both the binary and checksum from the same release tag.**
 
 ```bash
-# Linux amd64
+# Linux amd64 (from v1.0.1 - latest point release with Telegram auto-enable)
 curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.1/hydra-linux-amd64.tar.gz
-curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-linux-amd64.tar.gz.sha256
-sha256sum -c hydra-linux-amd64.tar.gz.sha256   # should say OK
+curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.1/hydra-linux-amd64.tar.gz.sha256
+sha256sum -c hydra-linux-amd64.tar.gz.sha256   # must say "OK"
 tar -xzf hydra-linux-amd64.tar.gz
 sudo install -m 0755 hydra-linux-amd64 /usr/local/bin/hydra
 rm -f hydra-linux-amd64.tar.gz hydra-linux-amd64.tar.gz.sha256 hydra-linux-amd64
 ```
 
 ```bash
-# macOS arm64 (Apple Silicon)
+# macOS arm64 (Apple Silicon) (from v1.0.1)
 curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.1/hydra-macos-arm64.tar.gz
-curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-macos-arm64.tar.gz.sha256
-sha256sum -c hydra-macos-arm64.tar.gz.sha256   # should say OK
+curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.1/hydra-macos-arm64.tar.gz.sha256
+sha256sum -c hydra-macos-arm64.tar.gz.sha256   # must say "OK"
 tar -xzf hydra-macos-arm64.tar.gz
 sudo install -m 0755 hydra-macos-arm64 /usr/local/bin/hydra
 rm -f hydra-macos-arm64.tar.gz hydra-macos-arm64.tar.gz.sha256 hydra-macos-arm64
@@ -45,7 +45,7 @@ rm -f hydra-macos-arm64.tar.gz hydra-macos-arm64.tar.gz.sha256 hydra-macos-arm64
 Verify:
 
 ```bash
-hydra --version   # hydra 1.0.0
+hydra --version   # hydra 1.0.0  (version is from Cargo.toml; code/features are v1.0.1)
 hydra --help
 ```
 
