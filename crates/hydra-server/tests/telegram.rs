@@ -28,11 +28,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hydra_core::SigningKey;
 use hydra_policy::{AgtAdapter, HydraConfig, Ruleset, TelegramConfig};
 use hydra_server::telegram::{
-    alert_from_event, bot_commands, handle_callback, handle_message, load_secrets, load_state,
-    main_keyboard_markup, resolve_runtime_config, run_alert_pass, save_state, secrets_path,
-    state_path, Action, AlertEvent, AlertKind, BotClient, CallbackQuery, IncomingMessage,
-    IncomingUpdate, MutatingEffect, NonceRegistry, TelegramError, TelegramSecrets, TelegramState,
-    HELP_TEXT, KEYBOARD_PENDING, KEYBOARD_RUNS, KEYBOARD_STATUS, NOT_SUPPORTED_TEXT,
+    alert_from_event, bot_commands, handle_callback, handle_callback_with_guides, handle_message,
+    load_secrets, load_state, main_keyboard_markup, resolve_runtime_config, run_alert_pass,
+    save_state, secrets_path, state_path, Action, AlertEvent, AlertKind, BotClient, CallbackQuery,
+    GuideRegistry, IncomingMessage, IncomingUpdate, MutatingEffect, NonceRegistry, TelegramError,
+    TelegramSecrets, TelegramState, HELP_TEXT, KEYBOARD_PENDING, KEYBOARD_RUNS, KEYBOARD_STATUS,
+    NOT_SUPPORTED_TEXT,
 };
 use hydra_server::{router, AuthTokens, DaemonState};
 use hydra_store::{EventStore, StoreOptions};
@@ -481,14 +482,36 @@ async fn drive(
     drive_with_nonces(dir, state, bot, updates, &NonceRegistry::default()).await
 }
 
+async fn drive_with_guides(
+    dir: &Path,
+    state: &Arc<DaemonState>,
+    bot: &FakeBot,
+    updates: Vec<Value>,
+    nonces: &NonceRegistry,
+    guides: &GuideRegistry,
+) -> Vec<(i64, String)> {
+    drive_inner(dir, state, bot, updates, nonces, guides).await
+}
+
 /// [`drive`] with a caller-owned nonce registry (button flows
 /// need one registry across `/pending` render + tap handling).
 async fn drive_with_nonces(
+    dir: &Path,
+    state: &Arc<DaemonState>,
+    bot: &FakeBot,
+    updates: Vec<Value>,
+    nonces: &NonceRegistry,
+) -> Vec<(i64, String)> {
+    drive_inner(dir, state, bot, updates, nonces, &GuideRegistry::default()).await
+}
+
+async fn drive_inner(
     _dir: &Path,
     state: &Arc<DaemonState>,
     bot: &FakeBot,
     updates: Vec<Value>,
     nonces: &NonceRegistry,
+    guides: &GuideRegistry,
 ) -> Vec<(i64, String)> {
     let client = BotClient::new(BOT_TOKEN, format!("http://{}", bot.addr)).expect("bot client");
     enum Delivery {
@@ -496,6 +519,7 @@ async fn drive_with_nonces(
         Buttons(i64, String, Value),
         Keyboard(i64, String, Value),
         Callback(Box<CallbackQuery>, MutatingEffect),
+        Edit(i64, i64, String),
     }
     let mut deliveries: Vec<Delivery> = Vec::new();
     {
@@ -507,9 +531,11 @@ async fn drive_with_nonces(
             };
             let action = match &update {
                 IncomingUpdate::Message(msg) => {
-                    handle_message(msg, OWNER, &store, head_seq, None, nonces)
+                    handle_message(msg, OWNER, &store, head_seq, None, nonces, guides)
                 }
-                IncomingUpdate::Callback(query) => handle_callback(query, OWNER, nonces),
+                IncomingUpdate::Callback(query) => {
+                    handle_callback_with_guides(query, OWNER, nonces, Some(guides))
+                }
             };
             let chat_id = match &update {
                 IncomingUpdate::Message(m) => m.chat_id,
@@ -528,7 +554,19 @@ async fn drive_with_nonces(
                     let text =
                         hydra_server::telegram::execute_effect(state, &mut store, OWNER, &effect)
                             .await;
-                    deliveries.push(Delivery::Text(OWNER, text));
+                    // Guided rejection (Phase B): the outcome edits
+                    // the replied-to tile in place (production
+                    // `deliver` semantics) instead of a fresh reply.
+                    let edit_id = match &effect {
+                        MutatingEffect::Reject {
+                            edit_message_id, ..
+                        } => *edit_message_id,
+                        _ => None,
+                    };
+                    deliveries.push(match edit_id {
+                        Some(mid) => Delivery::Edit(OWNER, mid, text),
+                        None => Delivery::Text(OWNER, text),
+                    });
                 }
                 Action::Callback { query, effect } => {
                     deliveries.push(Delivery::Callback(query, effect));
@@ -545,6 +583,13 @@ async fn drive_with_nonces(
                     .await
                     .expect("send reply");
                 sent_now.push((chat_id, text));
+            }
+            Delivery::Edit(chat_id, message_id, text) => {
+                let consumed = json!({"inline_keyboard": []});
+                client
+                    .edit_message_text_with_markup(chat_id, message_id, &text, Some(&consumed))
+                    .await
+                    .expect("edit tile");
             }
             Delivery::Buttons(chat_id, text, markup) => {
                 client
@@ -1258,7 +1303,15 @@ async fn poll_offset_persistence_prevents_duplicate_replies() {
             continue;
         };
         let store = state.store.lock().await;
-        match handle_message(msg, OWNER, &store, store.tail_seq(), None, &nonces) {
+        match handle_message(
+            msg,
+            OWNER,
+            &store,
+            store.tail_seq(),
+            None,
+            &nonces,
+            &GuideRegistry::default(),
+        ) {
             Action::Reply(text) => {
                 client
                     .send_message(msg.chat_id, &text)
@@ -1475,12 +1528,17 @@ async fn t26_pending_buttons_approve_executes_double_tap_refused() {
     assert_eq!(sent.len(), 1);
     assert!(sent[0].1.contains(&run_id), "pending text: {}", sent[0].1);
     assert!(sent[0].1.contains(&hash), "full hash shown: {}", sent[0].1);
-    assert_eq!(nonces.len(), 2, "one approve + one reject nonce");
+    assert_eq!(
+        nonces.len(),
+        3,
+        "one approve + one reject + one guide nonce"
+    );
     let marked = bot.marked();
     let markup: Value = serde_json::from_str(&marked[0].2).expect("reply_markup json");
     let buttons = &markup["inline_keyboard"][0];
     let approve_data = buttons[0]["callback_data"].as_str().expect("approve data");
     let reject_data = buttons[1]["callback_data"].as_str().expect("reject data");
+    let guide_data = buttons[2]["callback_data"].as_str().expect("guide data");
     assert!(
         approve_data.starts_with("v1|a|"),
         "approve payload: {approve_data}"
@@ -1488,6 +1546,10 @@ async fn t26_pending_buttons_approve_executes_double_tap_refused() {
     assert!(
         reject_data.starts_with("v1|r|"),
         "reject payload: {reject_data}"
+    );
+    assert!(
+        guide_data.starts_with("v1|g|"),
+        "guide payload: {guide_data}"
     );
 
     // Tap Approve -> executes exactly once; callback answered once.
@@ -2071,7 +2133,7 @@ async fn bot_commands_menu_registers_all_commands() {
     let names: Vec<&str> = cmds.iter().filter_map(|c| c["command"].as_str()).collect();
     assert_eq!(
         names,
-        vec!["help", "status", "pending", "runs", "run", "approve", "reject", "resolve"],
+        vec!["help", "status", "pending", "runs", "run", "approve", "reject", "guide", "resolve",],
         "menu must mirror the router command set: {names:?}"
     );
     for c in &cmds {
@@ -2120,6 +2182,7 @@ async fn reply_keyboard_labels_route_and_start_attaches_keyboard() {
         chat_id: OWNER,
         chat_type: "private".to_owned(),
         text: text.to_owned(),
+        reply_to_message_id: None,
     };
     // Status button -> same render as /status, with keyboard attached.
     match handle_message(
@@ -2129,6 +2192,7 @@ async fn reply_keyboard_labels_route_and_start_attaches_keyboard() {
         store.tail_seq(),
         None,
         &nonces,
+        &GuideRegistry::default(),
     ) {
         Action::ReplyWithKeyboard { text, markup } => {
             assert!(
@@ -2147,6 +2211,7 @@ async fn reply_keyboard_labels_route_and_start_attaches_keyboard() {
         store.tail_seq(),
         None,
         &nonces,
+        &GuideRegistry::default(),
     ) {
         Action::Reply(text) | Action::ReplyWithKeyboard { text, .. } => {
             assert!(!text.is_empty());
@@ -2161,6 +2226,7 @@ async fn reply_keyboard_labels_route_and_start_attaches_keyboard() {
         store.tail_seq(),
         None,
         &nonces,
+        &GuideRegistry::default(),
     ) {
         Action::Reply(text) => assert!(
             text.contains("No runs awaiting approval"),
@@ -2176,6 +2242,7 @@ async fn reply_keyboard_labels_route_and_start_attaches_keyboard() {
         store.tail_seq(),
         None,
         &nonces,
+        &GuideRegistry::default(),
     ) {
         Action::ReplyWithKeyboard { text, markup } => {
             assert_eq!(text, HELP_TEXT);
@@ -2194,6 +2261,7 @@ async fn reply_keyboard_labels_route_and_start_attaches_keyboard() {
         store.tail_seq(),
         None,
         &nonces,
+        &GuideRegistry::default(),
     ) {
         Action::Reply(text) => assert_eq!(text, NOT_SUPPORTED_TEXT),
         other => panic!("unknown text must be refused: {other:?}"),
@@ -2213,9 +2281,18 @@ async fn reply_keyboard_non_owner_ignored() {
         chat_id: OTHER,
         chat_type: "private".to_owned(),
         text: KEYBOARD_STATUS.to_owned(),
+        reply_to_message_id: None,
     };
     assert_eq!(
-        handle_message(&m, OWNER, &store, 0, None, &nonces),
+        handle_message(
+            &m,
+            OWNER,
+            &store,
+            0,
+            None,
+            &nonces,
+            &GuideRegistry::default()
+        ),
         Action::Ignore
     );
 }
@@ -2402,7 +2479,7 @@ async fn approval_alert_buttons_act_once() {
     let again = handle_callback(&query, OWNER, &nonces);
     match again {
         Action::Callback { effect, .. } => match effect {
-            MutatingEffect::Reject { run_id, note } => {
+            MutatingEffect::Reject { run_id, note, .. } => {
                 assert!(run_id.is_empty(), "stale tap carries no run: {run_id:?}");
                 assert_eq!(note.as_deref(), Some("__stale_callback__"));
             }
@@ -2418,5 +2495,359 @@ async fn approval_alert_buttons_act_once() {
             "still exactly one effect"
         );
     }
+    bot.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Intent summaries + Guide + decision_note (Phases A/B/C, decision 0009).
+// ---------------------------------------------------------------------------
+
+/// One owner reply update bound to a bot tile via
+/// `reply_to_message.message_id` (decision `0009` Guide binding).
+fn reply_update(update_id: i64, replied_to_message_id: i64, text: &str) -> Value {
+    json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": update_id,
+            "chat": {"id": OWNER, "type": "private"},
+            "text": text,
+            "reply_to_message": {"message_id": replied_to_message_id},
+        }
+    })
+}
+
+/// `summarize_intent` (Phase A): payment.create renders the golden
+/// currency-aware line; a hash mismatch and a missing payload both
+/// fail closed to "intent unavailable".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn summarize_intent_payment_golden_and_failclosed() {
+    use hydra_server::telegram::summarize_intent;
+
+    let dir = scratch("intent");
+    let state = build_state(&dir);
+    let addr = start_http(&state).await;
+    let (_run_id, hash) = seed_pending(addr, "intent-p1").await;
+
+    let store = state.store.lock().await;
+    // Golden (decision 0009 Phase A): 2,000,000 minor INR -> ₹20000.00.
+    let line = summarize_intent(&store, &hash, 300);
+    assert_eq!(line, "payment.create ₹20000.00 to Acme", "golden: {line}");
+
+    // Missing payload fails closed.
+    let bogus = "0".repeat(64);
+    assert_eq!(
+        summarize_intent(&store, &bogus, 300),
+        "intent unavailable",
+        "missing payload must fail closed"
+    );
+    // Mismatch (bytes whose hash != the queried hash) fails closed.
+    let payload = store.payload(&hash).expect("payload read").expect("row");
+    assert_eq!(hydra_core::sha256_hex(&payload), hash, "fixture sanity");
+    let wrong = hydra_core::sha256_hex(b"not the payload");
+    assert_ne!(wrong, hash);
+    assert_eq!(summarize_intent(&store, &wrong, 300), "intent unavailable");
+}
+
+/// `render_alert` with no enriched intent (pure projection callers)
+/// renders an explicit unavailable marker — intent blindness is
+/// never silent (Phase A, decision 0009).
+#[test]
+fn alert_without_intent_renders_unavailable() {
+    let mut alert = alert_from_event(&stored_event(
+        6,
+        "approval_requested",
+        Some("run-1"),
+        json!({"expires_at": "2026-12-15T00:00:00Z", "requested_by": "agent"}),
+    ))
+    .expect("approval alert");
+    assert_eq!(alert.intent, None);
+    let text = hydra_server::telegram::render_alert(&alert);
+    assert!(
+        text.contains("intent: intent unavailable"),
+        "unavailable renders explicitly: {text}"
+    );
+    alert.intent = Some("payment.create ₹20000.00 to Acme".to_owned());
+    let text = hydra_server::telegram::render_alert(&alert);
+    assert!(
+        text.contains("intent: payment.create ₹20000.00 to Acme"),
+        "enriched intent renders: {text}"
+    );
+}
+
+/// Guide tap -> waiting state (buttons consumed, reply binding
+/// registered) -> owner reply -> guided rejection with the note
+/// signed into `approval_rejected` (`approver = telegram:<chat>`),
+/// reservation released, and the note visible to the agent via
+/// `GET /v1/runs/{id}` `decision_note` (Phases B+C, decision 0009).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guide_tap_reply_rejects_with_note_and_agent_sees_it() {
+    let dir = scratch("guide-reply");
+    let state = build_state(&dir);
+    let bot = start_fake_bot(vec![]).await;
+    let addr = start_http(&state).await;
+    let (run_id, _hash) = seed_pending(addr, "guide-1").await;
+
+    let nonces = NonceRegistry::default();
+    let guides = GuideRegistry::default();
+
+    // /pending renders the three-button row (Approve/Reject/Guide)
+    // with the intent line shown.
+    let sent = drive_with_guides(
+        &dir,
+        &state,
+        &bot,
+        vec![update(401, OWNER, "private", "/pending")],
+        &nonces,
+        &guides,
+    )
+    .await;
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].1.contains("intent: payment.create"),
+        "/pending shows intent: {}",
+        sent[0].1
+    );
+    let marked = bot.marked();
+    let markup: Value = serde_json::from_str(&marked[0].2).expect("reply_markup json");
+    let buttons = &markup["inline_keyboard"][0];
+    assert_eq!(buttons.as_array().expect("row").len(), 3);
+    let guide_data = buttons[2]["callback_data"].as_str().expect("guide data");
+    assert!(
+        guide_data.starts_with("v1|g|"),
+        "guide payload: {guide_data}"
+    );
+
+    // Tap Guide on tile message 9001: waiting state, guide prompt
+    // registered, tile edited (buttons consumed), run NOT decided.
+    let tap = callback_update(402, "cb-guide-1", OWNER, "private", 9001, guide_data);
+    drive_with_guides(&dir, &state, &bot, vec![tap], &nonces, &guides).await;
+    assert_eq!(bot.answered(), vec!["cb-guide-1".to_owned()]);
+    let edited = bot.edited();
+    assert_eq!(edited.len(), 1, "guide tap edits the tile");
+    assert_eq!(edited[0].1, 9001);
+    assert!(
+        edited[0].2.contains("awaiting your guidance"),
+        "waiting state text: {}",
+        edited[0].2
+    );
+    assert!(
+        edited[0].2.contains("intent: payment.create"),
+        "waiting tile preserves intent: {}",
+        edited[0].2
+    );
+    assert!(guides.is_active(&run_id), "guide prompt is live");
+    {
+        let store = state.store.lock().await;
+        assert_eq!(
+            store.state().runs.get(&run_id).expect("run").state,
+            hydra_core::RunState::PendingApproval,
+            "guide tap must not decide the run"
+        );
+    }
+
+    // Whitespace-only reply is ignored by the router's empty-text
+    // guard (no reply, no oracle) and the prompt stays live — the
+    // empty-note refusal is fail-closed silence, never a decision.
+    let empty = drive_with_guides(
+        &dir,
+        &state,
+        &bot,
+        vec![reply_update(403, 9001, "   ")],
+        &nonces,
+        &guides,
+    )
+    .await;
+    assert!(empty.is_empty(), "empty reply must not send: {empty:?}");
+    assert!(guides.is_active(&run_id), "empty reply keeps prompt live");
+
+    // Real reply: guided rejection executes, tile edited in place.
+    let note = "max ₹10,000 — resubmit smaller";
+    let done = drive_with_guides(
+        &dir,
+        &state,
+        &bot,
+        vec![reply_update(404, 9001, note)],
+        &nonces,
+        &guides,
+    )
+    .await;
+    assert!(
+        done.is_empty(),
+        "guided outcome edits the tile, no fresh reply"
+    );
+    let edited = bot.edited();
+    assert_eq!(
+        edited.len(),
+        2,
+        "reply edits the tile (guided-rejection card)"
+    );
+    assert_eq!(edited[1].1, 9001);
+    assert!(
+        edited[1].2.contains("rejected with guidance"),
+        "guided card text: {}",
+        edited[1].2
+    );
+    assert!(
+        edited[1].2.contains("intent: payment.create"),
+        "guided card preserves intent: {}",
+        edited[1].2
+    );
+    assert!(!guides.is_active(&run_id), "guide prompt consumed");
+
+    // Signed rejection: state denied, approver telegram identity,
+    // reservation released by the shared core.
+    {
+        let store = state.store.lock().await;
+        assert_eq!(
+            store.state().runs.get(&run_id).expect("run").state,
+            hydra_core::RunState::Denied
+        );
+        assert_eq!(
+            recorded_approver(&store, &run_id).as_deref(),
+            Some(format!("telegram:{OWNER}").as_str())
+        );
+        assert!(
+            store
+                .state()
+                .reservations
+                .iter()
+                .filter(|(_, r)| r.state == hydra_store::ReservationState::Held)
+                .count()
+                == 0,
+            "guided rejection releases the reservation"
+        );
+    }
+
+    // Phase C: the submitting agent receives the guidance.
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        &format!("/v1/runs/{run_id}"),
+        Some(AGENT),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "get run: {body}");
+    let v: Value = serde_json::from_str(&body).expect("run json");
+    assert_eq!(v["state"], json!("denied"));
+    assert_eq!(
+        v["decision_note"],
+        json!(note),
+        "agent-visible note: {body}"
+    );
+    // A late second reply no longer binds (prompt consumed).
+    let late = drive_with_guides(
+        &dir,
+        &state,
+        &bot,
+        vec![reply_update(405, 9001, "second guidance")],
+        &nonces,
+        &guides,
+    )
+    .await;
+    assert_eq!(late[0].1, NOT_SUPPORTED_TEXT);
+    bot.stop();
+}
+
+/// `/guide <run_id> <note>` typed parity (Phase B): requires a live
+/// Guide prompt; without one the command refuses (no decision).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guide_typed_command_and_empty_note_refusal() {
+    let dir = scratch("guide-typed");
+    let state = build_state(&dir);
+    let bot = start_fake_bot(vec![]).await;
+    let addr = start_http(&state).await;
+    let (run_id, _hash) = seed_pending(addr, "guide-2").await;
+
+    let nonces = NonceRegistry::default();
+    let guides = GuideRegistry::default();
+
+    // No live prompt: /guide refuses, zero state change.
+    let sent = drive_with_guides(
+        &dir,
+        &state,
+        &bot,
+        vec![update(
+            501,
+            OWNER,
+            "private",
+            &format!("/guide {run_id} too big"),
+        )],
+        &nonces,
+        &guides,
+    )
+    .await;
+    assert!(
+        sent[0].1.contains("Usage: /guide"),
+        "no prompt: {}",
+        sent[0].1
+    );
+    {
+        let store = state.store.lock().await;
+        assert_eq!(
+            store.state().runs.get(&run_id).expect("run").state,
+            hydra_core::RunState::PendingApproval,
+            "/guide without a prompt must not decide"
+        );
+    }
+
+    // Render buttons, tap Guide (prompt live), then /guide completes.
+    let _ = drive_with_guides(
+        &dir,
+        &state,
+        &bot,
+        vec![update(502, OWNER, "private", "/pending")],
+        &nonces,
+        &guides,
+    )
+    .await;
+    let marked = bot.marked();
+    let idx = marked.len() - 1;
+    let markup: Value = serde_json::from_str(&marked[idx].2).expect("reply_markup json");
+    let guide_data = markup["inline_keyboard"][0][2]["callback_data"]
+        .as_str()
+        .expect("guide data");
+    let tap = callback_update(503, "cb-guide-2", OWNER, "private", 9101, guide_data);
+    drive_with_guides(&dir, &state, &bot, vec![tap], &nonces, &guides).await;
+    assert!(guides.is_active(&run_id));
+
+    // Typed /guide with a note -> guided rejection.
+    let sent = drive_with_guides(
+        &dir,
+        &state,
+        &bot,
+        vec![update(
+            504,
+            OWNER,
+            "private",
+            &format!("/guide {run_id} split this into two payments"),
+        )],
+        &nonces,
+        &guides,
+    )
+    .await;
+    assert!(
+        sent[0].1.contains("rejected with guidance"),
+        "typed guide outcome: {}",
+        sent[0].1
+    );
+    {
+        let store = state.store.lock().await;
+        assert_eq!(
+            store.state().runs.get(&run_id).expect("run").state,
+            hydra_core::RunState::Denied
+        );
+    }
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        &format!("/v1/runs/{run_id}"),
+        Some(AGENT),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_str(&body).expect("run json");
+    assert_eq!(v["decision_note"], json!("split this into two payments"));
     bot.stop();
 }
