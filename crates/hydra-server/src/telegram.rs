@@ -49,7 +49,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hydra_core::RunState;
 use hydra_policy::TelegramConfig;
@@ -61,6 +61,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 use crate::{apply_approval, apply_resolve, run_facts_all, DaemonState};
+use hydra_core::sha256_hex;
 
 /// Env var that overrides the Bot API base URL (diagnostic/test seam).
 pub const API_BASE_ENV: &str = "HYDRA_TELEGRAM_API_BASE";
@@ -102,6 +103,25 @@ pub enum TelegramError {
     Credentials(String),
     #[error("telegram state error: {0}")]
     State(String),
+}
+
+/// True when `e` is a permanent Bot API rejection (HTTP 4xx):
+/// the same request would fail identically forever (malformed
+/// text/markup, bad chat id, ...). Such an alert is a poison pill
+/// for the cursor — see the skip in [`run_alert_pass`]. Transient
+/// failures (5xx, transport, unreadable body) return false and
+/// keep the retry-next-tick doctrine.
+fn is_permanent_api_error(e: &TelegramError) -> bool {
+    let TelegramError::Api(msg) = e else {
+        return false;
+    };
+    let Some(code) = msg
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.trim().parse::<u16>().ok())
+    else {
+        return false;
+    };
+    (400..500).contains(&code)
 }
 
 fn transport(e: reqwest::Error) -> TelegramError {
@@ -316,6 +336,10 @@ pub struct IncomingMessage {
     pub chat_id: i64,
     pub chat_type: String,
     pub text: String,
+    /// `reply_to_message.message_id` when the owner replied to a
+    /// bot message (decision `0009`: Guide binds guidance to the
+    /// exact tile via this id). `None` for ordinary messages.
+    pub reply_to_message_id: Option<i64>,
 }
 
 impl IncomingMessage {
@@ -337,11 +361,16 @@ impl IncomingMessage {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let reply_to_message_id = message
+            .get("reply_to_message")
+            .and_then(|r| r.get("message_id"))
+            .and_then(Value::as_i64);
         Some(IncomingMessage {
             update_id,
             chat_id,
             chat_type,
             text,
+            reply_to_message_id,
         })
     }
 }
@@ -356,7 +385,7 @@ pub struct CallbackQuery {
     pub chat_id: i64,
     pub chat_type: String,
     pub message_id: i64,
-    /// Opaque button payload (`v1|a|<nonce>` / `v1|r|<nonce>`).
+    /// Opaque button payload (`v1|a|..` / `v1|r|..` / `v1|g|..`).
     pub data: String,
 }
 
@@ -389,9 +418,10 @@ impl CallbackQuery {
 pub enum CallbackVerb {
     Approve,
     Reject,
+    Guide,
 }
 
-/// Decode `callback_data` (`v1|a|<16-hex-nonce>` /
+/// Decode `callback_data` (`v1|a|..` / `v1|r|..` / `v1|g|<16-hex-nonce>` /
 /// `v1|r|<16-hex-nonce>`). Anything else is refused — the wire
 /// payload is only a nonce lookup key; `{run_id, action_hash}`
 /// live server-side in the registry (§4.14).
@@ -403,6 +433,7 @@ pub fn parse_callback_data(data: &str) -> Option<(CallbackVerb, String)> {
     }
     let verb = match parts.next()? {
         "a" => CallbackVerb::Approve,
+        "g" => CallbackVerb::Guide,
         "r" => CallbackVerb::Reject,
         _ => return None,
     };
@@ -636,11 +667,30 @@ impl BotClient {
         message_id: i64,
         text: &str,
     ) -> Result<(), TelegramError> {
-        let query = [
+        self.edit_message_text_with_markup(chat_id, message_id, text, None)
+            .await
+    }
+
+    /// Markup-aware `editMessageText` (Phase B, decision 0009): when
+    /// `markup` is `Some`, it is sent as `reply_markup` — an empty
+    /// `{"inline_keyboard": []}` consumes (removes) the buttons on
+    /// the tile being edited (Guide tap waiting state, guided-
+    /// rejection card, approve/reject outcome cards).
+    pub async fn edit_message_text_with_markup(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        markup: Option<&Value>,
+    ) -> Result<(), TelegramError> {
+        let mut query = vec![
             ("chat_id", chat_id.to_string()),
             ("message_id", message_id.to_string()),
             ("text", text.to_owned()),
         ];
+        if let Some(m) = markup {
+            query.push(("reply_markup", m.to_string()));
+        }
         self.call("editMessageText", &query, Duration::from_secs(15))
             .await?;
         Ok(())
@@ -659,6 +709,18 @@ impl BotClient {
             query.push(("text", text.to_owned()));
         }
         self.call("answerCallbackQuery", &query, Duration::from_secs(15))
+            .await?;
+        Ok(())
+    }
+
+    /// `setMyCommands`: register the bot's "/" menu (the browsable
+    /// command list next to the chat input). Stored server-side by
+    /// Telegram per bot; re-registering identical commands is a
+    /// no-op success, so callers do it once at startup. Best-effort
+    /// UX only — failure never affects polling or alerts.
+    pub async fn set_my_commands(&self, commands: &[Value]) -> Result<(), TelegramError> {
+        let query = [("commands", Value::Array(commands.to_vec()).to_string())];
+        self.call("setMyCommands", &query, Duration::from_secs(15))
             .await?;
         Ok(())
     }
@@ -693,16 +755,81 @@ Commands:\n\
 /status \u{2014} daemon + log head + counts needing attention\n\
 /runs \u{2014} recent runs (pending first)\n\
 /run <run_id> \u{2014} one run's state, attempt, and action hash\n\
-/pending \u{2014} runs awaiting approval, with Approve/Reject buttons\n\
+/pending \u{2014} runs awaiting approval, with Approve/Reject/Guide buttons\n\
 /approve <run_id> <action_hash> \u{2014} approve a pending run (hash must match)\n\
 /reject <run_id> [note] \u{2014} reject a pending run\n\
+/guide <run_id> <note> \u{2014} reject with guidance for the agent (tap Guide first, or reply to its prompt)\n\
 /resolve <run_id> succeeded|failed <note> \u{2014} settle a needs_reconciliation run\n\
 /help \u{2014} this text\n\
-Hydra cannot start workflows or submit actions from chat.";
+Tip: tap the menu button (bottom-left) to browse commands, or use the\n\
+Status / Pending / Runs buttons above the input. Hydra cannot start\n\
+workflows or submit actions from chat.";
 
 /// Generic refusal for unsupported commands (owner chat only).
 pub const NOT_SUPPORTED_TEXT: &str = "Not supported. Hydra chat handles only: \
-/status, /runs, /run <run_id>, /pending, /approve, /reject, /resolve, /help.";
+/status, /runs, /run <run_id>, /pending, /approve, /reject, /guide, /resolve, /help.";
+
+/// The bot's command list for Telegram's built-in "/" menu next to
+/// the chat input (registered via `setMyCommands` at startup — see
+/// [`BotClient::set_my_commands`]). Descriptions are short, plain,
+/// and state each command's argument shape honestly.
+#[must_use]
+pub fn bot_commands() -> Vec<Value> {
+    vec![
+        json!({"command": "help", "description": "Show commands and how Hydra chat works"}),
+        json!({"command": "status", "description": "Daemon reachability, log head, counts needing attention"}),
+        json!({"command": "pending", "description": "Runs awaiting approval, with Approve/Reject/Guide buttons"}),
+        json!({"command": "runs", "description": "Recent runs, pending first"}),
+        json!({"command": "run", "description": "One run's details: /run <run_id>"}),
+        json!({"command": "approve", "description": "Approve: /approve <run_id> <action_hash>"}),
+        json!({"command": "reject", "description": "Reject: /reject <run_id> [note]"}),
+        json!({"command": "guide", "description": "Reject with guidance: /guide <run_id> <note> (tap Guide first, or reply to its prompt)"}),
+        json!({"command": "resolve", "description": "Settle a stuck run: /resolve <run_id> succeeded|failed <note>"}),
+    ]
+}
+
+/// Labels of the persistent reply keyboard (one-tap shortcut buttons
+/// shown above the chat input). Tapping a button sends its label as
+/// a normal owner message, so `handle_message` routes these exact
+/// strings to the matching read-only views.
+pub const KEYBOARD_STATUS: &str = "Status";
+pub const KEYBOARD_PENDING: &str = "Pending";
+pub const KEYBOARD_RUNS: &str = "Runs";
+
+/// The persistent reply-keyboard markup attached to /start, /help,
+/// and /status replies. Mutating commands deliberately have NO
+/// reply-keyboard button: Approve/Reject stay on nonce-bound inline
+/// buttons (hash-fenced, single-use) so a stray tap can never act.
+#[must_use]
+pub fn main_keyboard_markup() -> Value {
+    json!({
+        "keyboard": [[
+            {"text": KEYBOARD_STATUS},
+            {"text": KEYBOARD_PENDING},
+            {"text": KEYBOARD_RUNS},
+        ]],
+        "resize_keyboard": true,
+        "is_persistent": true,
+    })
+}
+
+/// Inline Approve/Reject/Guide button row for one pending run,
+/// shared by `/pending` and approval alerts. `callback_data`
+/// carries fresh single-use nonces bound server-side to
+/// `{run_id, action_hash}` (see [`NonceRegistry`]); the full hash
+/// stays visible in the message text so the owner verifies before
+/// tapping. `Guide` is a guided rejection (decision 0009 Phase B):
+/// tapping it enters a waiting state — the owner's reply becomes
+/// the rejection note through the shared §4.11 core.
+fn approval_buttons_keyboard(nonces: &NonceRegistry, run_id: &str, hash: &str) -> Value {
+    let (approve_nonce, reject_nonce) = nonces.issue(run_id, hash);
+    let guide_nonce = nonces.issue_guide(run_id, hash);
+    json!({"inline_keyboard": [[
+        {"text": "\u{2713} Approve", "callback_data": format!("v1|a|{approve_nonce}")},
+        {"text": "\u{2717} Reject", "callback_data": format!("v1|r|{reject_nonce}")},
+        {"text": "\u{1f9ed} Guide", "callback_data": format!("v1|g|{guide_nonce}")},
+    ]]})
+}
 
 /// A mutating effect the poll loop must execute under the store
 /// lock through the shared §4.11 cores (Phase 8.2). The router is
@@ -721,12 +848,22 @@ pub enum MutatingEffect {
     Reject {
         run_id: String,
         note: Option<String>,
+        /// Tile to edit in place with the outcome (Phase B guided
+        /// rejection via reply-to: the replied-to tile message id).
+        /// `None` for plain `/reject` and button Reject (a fresh
+        /// reply / callback edit already covers those).
+        edit_message_id: Option<i64>,
     },
     Resolve {
         run_id: String,
         outcome: String,
         note: String,
     },
+    /// Owner tapped Guide on this run's pending tile; the bot is now
+    /// waiting for their reply (or `/guide <run_id> <note>`), which
+    /// will become the mandatory note of a guided rejection through
+    /// the shared §4.11 core (decision 0009 Phase B).
+    Guide { run_id: String },
 }
 
 /// What the poll loop decided to do with one parsed update.
@@ -741,6 +878,14 @@ pub enum Action {
     ReplyWithButtons {
         text: String,
         /// `reply_markup` JSON: one button row per pending run.
+        markup: Value,
+    },
+    /// Reply with the persistent reply keyboard attached
+    /// (/start, /help, /status): read-only views plus one-tap
+    /// shortcut buttons above the input.
+    ReplyWithKeyboard {
+        text: String,
+        /// `reply_markup` JSON (see [`main_keyboard_markup`]).
         markup: Value,
     },
     /// Execute a mutating command through the shared §4.11 cores,
@@ -774,7 +919,11 @@ struct NonceBinding {
 
 impl NonceRegistry {
     /// Mint a fresh approve/reject nonce pair for one pending run.
-    fn issue(&self, run_id: &str, action_hash: &str) -> (String, String) {
+    ///
+    /// Public so embedding/test code can render buttons exactly like
+    /// the daemon does (`/pending`, approval alerts); the nonces
+    /// remain single-use regardless of who minted them.
+    pub fn issue(&self, run_id: &str, action_hash: &str) -> (String, String) {
         let mut map = self.inner.lock().expect("nonce registry lock");
         // Bound growth: a forgotten `/pending` render must not leak
         // unboundedly. Expunging everything is safe — worst case a
@@ -799,6 +948,25 @@ impl NonceRegistry {
             },
         );
         (approve, reject)
+    }
+
+    /// Mint a fresh guide nonce for one pending run (Phase B,
+    /// decision 0009): single-use, bound to `{run_id, action_hash}`,
+    /// distinct from the approve/reject pair. Latest-only per run.
+    pub fn issue_guide(&self, run_id: &str, action_hash: &str) -> String {
+        let mut map = self.inner.lock().expect("nonce registry lock");
+        if map.len() > 512 {
+            map.clear();
+        }
+        let guide = mint_nonce(&mut map);
+        map.insert(
+            guide.clone(),
+            NonceBinding {
+                run_id: run_id.to_owned(),
+                action_hash: action_hash.to_owned(),
+            },
+        );
+        guide
     }
 
     /// Expunge a nonce on first use, returning its binding. Unknown
@@ -842,6 +1010,213 @@ fn mint_nonce(map: &mut HashMap<String, NonceBinding>) -> String {
     }
 }
 
+/// In-memory Guide registry (Phase B, decision 0009): latest-only per
+/// run, 10-minute TTL, fail-closed (restart forgets it). A `Guide`
+/// tap registers the tile's `message_id`; the owner's reply (bound
+/// via `reply_to_message.message_id` or `/guide <run_id> <note>`)
+/// is matched here, then converted into a guided rejection through
+/// the shared §4.11 core with `note = <reply text>`.
+#[derive(Default)]
+pub struct GuideRegistry {
+    inner: Mutex<HashMap<String, GuideState>>,
+}
+
+struct GuideState {
+    run_id: String,
+    action_hash: String,
+    message_id: i64,
+    created: Instant,
+}
+
+impl GuideRegistry {
+    /// Register a fresh Guide prompt. Latest-only per run: the
+    /// previous prompt for this `run_id` is overwritten.
+    pub fn register(&self, run_id: &str, action_hash: &str, message_id: i64) {
+        let mut map = self.inner.lock().expect("guide registry lock");
+        map.insert(
+            run_id.to_owned(),
+            GuideState {
+                run_id: run_id.to_owned(),
+                action_hash: action_hash.to_owned(),
+                message_id,
+                created: Instant::now(),
+            },
+        );
+    }
+
+    /// Try to consume the Guide prompt for `run_id`, optionally
+    /// checking `required_message_id` when bound via reply-to.
+    /// Returns `Some((run_id, action_hash))` on a live entry (exact
+    /// `message_id` match when `required_message_id` is `Some`,
+    /// TTL not expired); `None` otherwise. On success the entry is
+    /// removed — double reply or a second tap refuses. Used by the
+    /// reply-to path (run unknown until we scan) and the `/guide
+    /// <run_id>` path (run explicit).
+    pub fn take_by_message_id_any(&self, message_id: i64) -> Option<(String, String)> {
+        let mut map = self.inner.lock().expect("guide registry lock");
+        // Scan for an entry matching this message_id (latest guide
+        // prompts are the only ones that can match — fail-closed any
+        // closed entry never matches).
+        let run_id = map
+            .values()
+            .find(|s| s.message_id == message_id && s.created.elapsed() <= Duration::from_secs(600))
+            .map(|s| s.run_id.clone())?;
+        let state = map.remove(&run_id)?;
+        Some((state.run_id, state.action_hash))
+    }
+
+    /// Try to consume the Guide prompt for `run_id` by the owner's
+    /// reply `message_id` (`/guide` parity also uses this with an
+    /// optional id check). See [`Self::take_by_message_id_any`].
+    pub fn take(&self, run_id: &str, expected_message_id: Option<i64>) -> Option<(String, String)> {
+        let mut map = self.inner.lock().expect("guide registry lock");
+        if !map.contains_key(run_id) {
+            return None;
+        }
+        let state = map.get(run_id)?;
+        if let Some(mid) = expected_message_id {
+            if state.message_id != mid {
+                return None;
+            }
+        }
+        if state.created.elapsed() > Duration::from_secs(600) {
+            map.remove(run_id);
+            return None;
+        }
+        let state = map.remove(run_id)?;
+        Some((state.run_id, state.action_hash))
+    }
+
+    /// Whether a Guide prompt is currently active for `run_id`.
+    pub fn is_active(&self, run_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("guide registry lock")
+            .contains_key(run_id)
+    }
+
+    /// Expire stale entries (fail-closed TTL sweep).
+    pub fn sweep(&self) {
+        let mut map = self.inner.lock().expect("guide registry lock");
+        let now = Instant::now();
+        map.retain(|_, v| now.duration_since(v.created) <= Duration::from_secs(600));
+    }
+}
+
+/// Summarize the action payload into a human-readable, hash-verified
+/// intent line (Phase A, decision 0009).
+///
+/// Reads the exact payload bytes from [`EventStore::payload`] (the
+/// `payloads` table row, committed in the same transaction as the
+/// `action_received` event), then re-verifies
+/// `SHA-256(payload) == action_hash`. Any missing payload or hash
+/// mismatch fails closed to `"intent unavailable"` — the buttons stay,
+/// the approval core's hash fence remains authoritative.
+///
+/// `payment.create` renders currency-aware minor-unit formatting
+/// (`amount_minor` 1500000 INR -> `₹15,000.00`). Other action types
+/// fall back to sorted scalar `key: value` pairs; secret-looking keys
+/// (`*key*`, `*secret*`, `*token*`, `*password*`, `*auth*`) are
+/// excluded. Output is sanitized plain text (no parse mode),
+/// length-capped at `max_len` bytes.
+#[must_use]
+pub fn summarize_intent(store: &EventStore, action_hash: &str, max_len: usize) -> String {
+    let payload = match store.payload(action_hash) {
+        Ok(Some(bytes)) => bytes,
+        _ => return "intent unavailable".to_owned(),
+    };
+
+    let computed = sha256_hex(&payload);
+    if computed != action_hash {
+        return "intent unavailable".to_owned();
+    }
+
+    let payload_str = match String::from_utf8(payload) {
+        Ok(s) => s,
+        Err(_) => return "intent unavailable".to_owned(),
+    };
+    let payload_val: Value = match serde_json::from_str(&payload_str) {
+        Ok(v) => v,
+        Err(_) => return "intent unavailable".to_owned(),
+    };
+
+    let action_type = payload_val
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let params = payload_val.get("params").cloned().unwrap_or(Value::Null);
+
+    let summary = if action_type == "payment.create" {
+        summarize_payment(&params)
+    } else {
+        summarize_params(&params, action_type)
+    };
+
+    sanitize(&summary, max_len)
+}
+
+fn summarize_payment(params: &Value) -> String {
+    let amount_minor = params
+        .get("amount_minor")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let currency = params
+        .get("currency")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_uppercase();
+    let vendor = params
+        .get("vendor")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+
+    let amount = amount_minor as f64 / 100.0;
+    let formatted = match currency.as_str() {
+        "INR" => format!("₹{:.2}", amount),
+        "USD" => format!("${:.2}", amount),
+        "EUR" => format!("€{:.2}", amount),
+        "GBP" => format!("£{:.2}", amount),
+        other if !other.is_empty() => format!("{} {:.2}", other, amount),
+        _ => format!("{:.2}", amount),
+    };
+
+    format!("payment.create {} to {}", formatted, vendor)
+}
+
+fn summarize_params(params: &Value, action_type: &str) -> String {
+    let mut pairs: Vec<String> = Vec::new();
+    if let Value::Object(map) = params {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for k in keys {
+            let lk = k.to_lowercase();
+            if lk.contains("key")
+                || lk.contains("secret")
+                || lk.contains("token")
+                || lk.contains("password")
+                || lk.contains("auth")
+            {
+                continue;
+            }
+            let v = &map[k];
+            let val_str = match v {
+                Value::String(s) => format!("\"{}\"", s),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Null => "null".to_owned(),
+                _ => continue,
+            };
+            pairs.push(format!("{}: {}", k, val_str));
+        }
+    }
+
+    if pairs.is_empty() {
+        format!("{} (no readable params)", action_type)
+    } else {
+        format!("{} [{}]", action_type, pairs.join(", "))
+    }
+}
+
 /// Pure command router for text messages (§4.14, T25): allowlist
 /// first — a non-owner or non-private message is `Ignore` (no
 /// reply, no oracle) regardless of content. Owner read-only
@@ -860,6 +1235,7 @@ pub fn handle_message(
     head_seq: i64,
     verify_ok: Option<bool>,
     nonces: &NonceRegistry,
+    guides: &GuideRegistry,
 ) -> Action {
     if msg.chat_id != owner_chat_id || msg.chat_type != "private" {
         return Action::Ignore;
@@ -868,14 +1244,54 @@ pub fn handle_message(
     if text.is_empty() {
         return Action::Ignore;
     }
+    // Guide reply binding (Phase B, decision 0009): the owner replied
+    // to a bot message. If that message is a live Guide prompt, the
+    // reply text (mandatory, non-empty) becomes the note of a guided
+    // rejection via the shared §4.11 core. Empty/whitespace notes are
+    // refused (stay in the waiting state). Reply-to without a live
+    // Guide prompt falls through to the generic refusal — the
+    // reply_to_message_id is a binding, never an authority by itself.
+    if let Some(replied_to) = msg.reply_to_message_id {
+        if let Some((run_id, action_hash)) = guides.take_by_message_id_any(replied_to) {
+            let note = sanitize(text, 500);
+            if note.trim().is_empty() {
+                // Re-register so the owner can try again.
+                guides.register(&run_id, &action_hash, replied_to);
+                return Action::Reply(format!(
+                    "Guidance cannot be empty — reply again with the note for run {run_id}."
+                ));
+            }
+            return Action::Mutate(MutatingEffect::Reject {
+                run_id: sanitize(&run_id, 128),
+                note: Some(note),
+                edit_message_id: Some(replied_to),
+            });
+        }
+    }
+    // Reply-keyboard button taps arrive as plain owner text (the
+    // label IS the command); map them onto the slash commands and
+    // fall through to the same read-only renders. Slash-less text
+    // that matches no button keeps the generic refusal.
+    let text = match text {
+        KEYBOARD_STATUS => "/status",
+        KEYBOARD_PENDING => "/pending",
+        KEYBOARD_RUNS => "/runs",
+        other => other,
+    };
     let mut parts = text.split_whitespace();
     let command = parts.next().unwrap_or_default();
     // Strip a `@BotName` suffix (`/status@myhydrabot`); groups are
     // already ignored above, so this is purely defensive.
     let command = command.split('@').next().unwrap_or(command);
     match command {
-        "/start" | "/help" => Action::Reply(HELP_TEXT.to_owned()),
-        "/status" => Action::Reply(render_status(store, head_seq, verify_ok)),
+        "/start" | "/help" => Action::ReplyWithKeyboard {
+            text: HELP_TEXT.to_owned(),
+            markup: main_keyboard_markup(),
+        },
+        "/status" => Action::ReplyWithKeyboard {
+            text: render_status(store, head_seq, verify_ok),
+            markup: main_keyboard_markup(),
+        },
         "/runs" => Action::Reply(render_runs(store)),
         "/run" => match parts.next() {
             Some(run_id) => Action::Reply(render_run(store, run_id)),
@@ -903,10 +1319,41 @@ pub fn handle_message(
                 Action::Mutate(MutatingEffect::Reject {
                     run_id: sanitize(run_id, 128),
                     note,
+                    edit_message_id: None,
                 })
             }
             None => Action::Reply("Usage: /reject <run_id> [note]".to_owned()),
         },
+        "/guide" => {
+            // /guide <run_id> <note>: typed parity for the Guide
+            // reply-binding (decision 0009). Requires an active
+            // Guide prompt for this run (tap Guide first, then type),
+            // or a live reply-to binding (handled above). Note is
+            // mandatory and non-empty — an empty note refuses with
+            // no state change and the prompt stays live.
+            let run_raw = parts.next().map(str::to_owned);
+            let rest: Vec<&str> = parts.collect();
+            let note = rest.join(" ");
+            match (run_raw, note) {
+                (Some(run_raw), note) if !note.trim().is_empty() => {
+                    let run_id = sanitize(&run_raw, 128);
+                    match guides.take(&run_id, None) {
+                        Some((_r, _h)) => Action::Mutate(MutatingEffect::Reject {
+                            run_id,
+                            note: Some(sanitize(&note, 500)),
+                            edit_message_id: msg.reply_to_message_id,
+                        }),
+                        None => Action::Reply(
+                            "Usage: /guide <run_id> <note> (tap Guide on the pending card first, or reply to its prompt message with guidance)"
+                                .to_owned(),
+                        ),
+                    }
+                }
+                _ => Action::Reply(
+                    "Usage: /guide <run_id> <note> (note required; tap Guide on the pending card first, or reply to its prompt)".to_owned(),
+                ),
+            }
+        }
         "/resolve" => {
             let run_id = parts.next();
             let outcome = parts.next();
@@ -963,16 +1410,19 @@ fn render_pending(store: &EventStore, nonces: &NonceRegistry) -> Action {
     let mut text = String::from("Pending approvals (verify the hash, then tap):");
     let mut keyboard: Vec<Value> = Vec::new();
     for (run_id, hash) in &rows {
+        // Intent summary (Phase A, decision 0009): full line on
+        // /pending so the owner approves with knowledge of what the
+        // action is. Hash re-verified before rendering; mismatch
+        // degrades to "intent unavailable".
+        let intent = summarize_intent(store, hash, 240);
         text.push_str(&format!(
-            "\n- {} hash {}",
+            "\n- {} hash {}\n  intent: {}",
             sanitize(run_id, 64),
-            sanitize(hash, 64)
+            sanitize(hash, 64),
+            intent
         ));
-        let (approve_nonce, reject_nonce) = nonces.issue(run_id, hash);
-        keyboard.push(json!([
-            {"text": "\u{2713} Approve", "callback_data": format!("v1|a|{approve_nonce}")},
-            {"text": "\u{2717} Reject", "callback_data": format!("v1|r|{reject_nonce}")},
-        ]));
+        let row = approval_buttons_keyboard(nonces, run_id, hash);
+        keyboard.push(row["inline_keyboard"][0].clone());
     }
     Action::ReplyWithButtons {
         text: sanitize(&text, 2000),
@@ -992,6 +1442,20 @@ pub fn handle_callback(
     owner_chat_id: i64,
     nonces: &NonceRegistry,
 ) -> Action {
+    handle_callback_with_guides(query, owner_chat_id, nonces, None)
+}
+
+/// [`handle_callback`] variant that also registers a Guide prompt
+/// on a Guide tap (Phase B, decision 0009). When `guides` is `None`
+/// the verb resolves identically but no prompt is registered
+/// (test/back-compat path).
+#[allow(clippy::too_many_arguments)]
+pub fn handle_callback_with_guides(
+    query: &CallbackQuery,
+    owner_chat_id: i64,
+    nonces: &NonceRegistry,
+    guides: Option<&GuideRegistry>,
+) -> Action {
     if query.chat_id != owner_chat_id || query.chat_type != "private" {
         return Action::Ignore;
     }
@@ -1006,6 +1470,7 @@ pub fn handle_callback(
             effect: MutatingEffect::Reject {
                 run_id: String::new(),
                 note: Some("__stale_callback__".to_owned()),
+                edit_message_id: None,
             },
         };
     };
@@ -1018,7 +1483,20 @@ pub fn handle_callback(
         CallbackVerb::Reject => MutatingEffect::Reject {
             run_id: binding.run_id,
             note: None,
+            edit_message_id: None,
         },
+        CallbackVerb::Guide => {
+            // Guide tap: register the waiting prompt bound to this
+            // tile's message id (decision 0009 Phase B). The nonce
+            // is already expunged by expunge_run above, so a second
+            // Guide tap on the same render refuses with a toast.
+            if let Some(g) = guides {
+                g.register(&binding.run_id, &binding.action_hash, query.message_id);
+            }
+            MutatingEffect::Guide {
+                run_id: binding.run_id,
+            }
+        }
     };
     Action::Callback {
         query: Box::new(query.clone()),
@@ -1097,13 +1575,27 @@ fn render_runs(store: &EventStore) -> String {
         } else {
             1
         };
+        // Short intent form on /runs (Phase A): pending runs only,
+        // truncated so /runs stays a compact list. Missing/mismatched
+        // payload degrades to "intent unavailable".
+        let short_intent = if rec.state == RunState::PendingApproval {
+            match hash.as_deref() {
+                Some(h) if !h.is_empty() => {
+                    format!("intent: {}\n  ", summarize_intent(store, h, 120))
+                }
+                _ => "intent: intent unavailable\n  ".to_owned(),
+            }
+        } else {
+            String::new()
+        };
         rows.push((
             rank,
             updated_at.clone().unwrap_or_default(),
             run_id.clone(),
             run_state_str(rec.state).to_owned(),
             format!(
-                "{} (attempt {}, hash {}, {})",
+                "{}{} (attempt {}, hash {}, {})",
+                short_intent,
                 sanitize(run_id, 64),
                 rec.attempt,
                 hash.as_deref()
@@ -1130,7 +1622,8 @@ fn render_runs(store: &EventStore) -> String {
 }
 
 /// `/run <run_id>`: one run's state/attempt/action hash from the
-/// store projection. Unknown id -> "not found".
+/// store projection. Unknown id -> "not found". On a pending run the
+/// full hash-verified intent line is shown (Phase A, decision 0009).
 fn render_run(store: &EventStore, run_id: &str) -> String {
     let run_id = sanitize(run_id, 128);
     let Some(rec) = store.state().runs.get(&run_id) else {
@@ -1145,9 +1638,20 @@ fn render_run(store: &EventStore, run_id: &str) -> String {
     let hash_text = hash
         .and_then(|h| h.get(..12).map(str::to_owned))
         .unwrap_or_else(|| "-".to_owned());
+    // Intent line (Phase A): full form on /run for pending runs.
+    let intent_line = if rec.state == RunState::PendingApproval {
+        match hash {
+            Some(h) if !h.is_empty() => {
+                format!("\nintent: {}", summarize_intent(store, h, 400))
+            }
+            _ => "\nintent: intent unavailable".to_owned(),
+        }
+    } else {
+        String::new()
+    };
     sanitize(
         &format!(
-            "Run {run_id}\nstate: {}\nattempt: {}\naction_hash: {hash_text}\u{2026}",
+            "Run {run_id}\nstate: {}\nattempt: {}\naction_hash: {hash_text}\u{2026}{intent_line}",
             run_state_str(rec.state),
             rec.attempt,
         ),
@@ -1222,7 +1726,7 @@ pub async fn execute_effect(
     owner_chat_id: i64,
     effect: &MutatingEffect,
 ) -> String {
-    if let MutatingEffect::Reject { run_id, note } = effect {
+    if let MutatingEffect::Reject { run_id, note, .. } = effect {
         if run_id.is_empty() && note.as_deref() == Some("__stale_callback__") {
             return "Already handled or stale \u{2014} no second effect.".to_owned();
         }
@@ -1231,9 +1735,20 @@ pub async fn execute_effect(
     let run_id = match effect {
         MutatingEffect::Approve { run_id, .. }
         | MutatingEffect::Reject { run_id, .. }
-        | MutatingEffect::Resolve { run_id, .. } => run_id.clone(),
+        | MutatingEffect::Resolve { run_id, .. }
+        | MutatingEffect::Guide { run_id, .. } => run_id.clone(),
     };
     let result: Result<String, (String, String)> = match effect {
+        MutatingEffect::Guide { run_id } => {
+            // Guide never mutates directly (decision 0009): the tap
+            // registers a waiting state; the owner's reply (via
+            // reply_to_message or /guide) completes the rejection.
+            // This pure handler only confirms the waiting transition;
+            // registration happens in handle_callback's caller via
+            // the shared registry.
+            info!("telegram: run {run_id} guide waiting by {approver}");
+            Ok("awaiting your guidance — reply to this message (or /guide <note>) to reject with a note.".to_owned())
+        }
         MutatingEffect::Approve {
             run_id,
             action_hash,
@@ -1262,7 +1777,7 @@ pub async fn execute_effect(
                 Err(e) => Err(effect_error(&e)),
             }
         }
-        MutatingEffect::Reject { run_id, note } => {
+        MutatingEffect::Reject { run_id, note, .. } => {
             match apply_approval(
                 state,
                 store,
@@ -1276,7 +1791,15 @@ pub async fn execute_effect(
             {
                 Ok(_) => {
                     info!("telegram: run {run_id} rejected by {approver}");
-                    Ok("rejected; reservation released.".to_owned())
+                    // Guided rejection (Phase B): a note-bearing
+                    // rejection names itself so the owner sees the
+                    // guidance was recorded (and reaches the agent
+                    // via GET /v1/runs decision_note, Phase C).
+                    if note.is_some() {
+                        Ok("rejected with guidance; reservation released.".to_owned())
+                    } else {
+                        Ok("rejected; reservation released.".to_owned())
+                    }
                 }
                 Err(e) => Err(effect_error(&e)),
             }
@@ -1298,7 +1821,33 @@ pub async fn execute_effect(
             Err(e) => Err(effect_error(&e)),
         },
     };
+    // Intent preservation (Phase A, decision 0009): post-tap edits
+    // keep the hash-verified intent line instead of replacing it
+    // with a bare outcome. Applies to Approve/Reject/Guide taps on
+    // a pending run (Resolve has no action payload to summarize).
+    let intent_suffix = match effect {
+        MutatingEffect::Approve { .. }
+        | MutatingEffect::Reject { .. }
+        | MutatingEffect::Guide { .. } => {
+            let hash = intent_hash_for_run(store, &run_id);
+            match hash {
+                Some(h) => format!("\nintent: {}", summarize_intent(store, &h, 300)),
+                None => "\nintent: intent unavailable".to_owned(),
+            }
+        }
+        MutatingEffect::Resolve { .. } => String::new(),
+    };
+    let result = result.map(|line| format!("{line}{intent_suffix}"));
     render_effect_result(&run_id, &result)
+}
+
+/// The stored `action_hash` for `run_id` (latest decision mirror),
+/// used for intent preservation after a tap. Reads the store's
+/// event facts (single pass). `None` when unknown.
+fn intent_hash_for_run(store: &EventStore, run_id: &str) -> Option<String> {
+    let events = store.read_all().ok()?;
+    let facts = run_facts_all(&events);
+    facts.get(run_id).and_then(|f| f.2.clone())
 }
 
 fn hash_prefix(hash: &str) -> String {
@@ -1321,6 +1870,9 @@ pub struct PollLoopConfig {
     /// Single-use `/pending` button nonces (Phase 8.2). In-memory:
     /// a restart expunges every outstanding nonce (fail closed).
     pub nonces: Arc<NonceRegistry>,
+    /// Live Guide prompts (Phase B, decision 0009). In-memory,
+    /// latest-only per run, 10-minute TTL, fail-closed on restart.
+    pub guides: Arc<GuideRegistry>,
 }
 
 /// Resolve and build the poll-loop config from daemon state.
@@ -1339,6 +1891,7 @@ pub fn poll_loop_config(state: &DaemonState) -> Result<Option<PollLoopConfig>, T
         poll_timeout_secs: runtime.poll_timeout_secs,
         verify_ok: None,
         nonces: Arc::new(NonceRegistry::default()),
+        guides: Arc::new(GuideRegistry::default()),
     }))
 }
 
@@ -1370,6 +1923,13 @@ pub async fn run_poll_loop(state: Arc<DaemonState>, cfg: PollLoopConfig) {
         "telegram: polling enabled for owner chat {} (timeout {}s, resume offset {})",
         cfg.owner_chat_id, cfg.poll_timeout_secs, offset
     );
+    // Register the browsable "/" command menu once per boot. Stored
+    // server-side by Telegram; a failure here is UX-only and must
+    // never affect polling (the owner still has /help + keyboard).
+    match cfg.client.set_my_commands(&bot_commands()).await {
+        Ok(()) => info!("telegram: command menu registered (setMyCommands)"),
+        Err(e) => warn!("telegram: setMyCommands failed: {e}; command menu unavailable"),
+    }
     loop {
         let (batch, max_id) = match cfg.client.get_updates(offset, cfg.poll_timeout_secs).await {
             Ok(pair) => pair,
@@ -1422,8 +1982,18 @@ enum LoopOutcome {
         update_id: i64,
         chat_id: i64,
         text: String,
+        /// Phase B (decision 0009): when `Some`, the outcome edits
+        /// this tile message in place (guided-rejection card)
+        /// instead of sending a fresh reply.
+        edit_message_id: Option<i64>,
     },
     ReplyButtons {
+        update_id: i64,
+        chat_id: i64,
+        text: String,
+        markup: Value,
+    },
+    ReplyKeyboard {
         update_id: i64,
         chat_id: i64,
         text: String,
@@ -1459,6 +2029,7 @@ async fn decide_one(
                             update_id: msg.update_id,
                             chat_id: msg.chat_id,
                             text: format!("Pending list unavailable ({e})."),
+                            edit_message_id: None,
                         };
                     }
                 }
@@ -1470,9 +2041,12 @@ async fn decide_one(
                 store.tail_seq(),
                 cfg.verify_ok,
                 &cfg.nonces,
+                &cfg.guides,
             )
         }
-        IncomingUpdate::Callback(query) => handle_callback(query, cfg.owner_chat_id, &cfg.nonces),
+        IncomingUpdate::Callback(query) => {
+            handle_callback_with_guides(query, cfg.owner_chat_id, &cfg.nonces, Some(&cfg.guides))
+        }
     };
     match action {
         Action::Ignore => LoopOutcome::Nothing,
@@ -1480,6 +2054,7 @@ async fn decide_one(
             update_id: update_id_of(update),
             chat_id: owner_only_chat(cfg, update),
             text,
+            edit_message_id: None,
         },
         Action::ReplyWithButtons { text, markup } => LoopOutcome::ReplyButtons {
             update_id: update_id_of(update),
@@ -1487,11 +2062,26 @@ async fn decide_one(
             text,
             markup,
         },
-        Action::Mutate(effect) => LoopOutcome::Reply {
+        Action::ReplyWithKeyboard { text, markup } => LoopOutcome::ReplyKeyboard {
             update_id: update_id_of(update),
             chat_id: owner_only_chat(cfg, update),
-            text: execute_effect(state, store, cfg.owner_chat_id, &effect).await,
+            text,
+            markup,
         },
+        Action::Mutate(effect) => {
+            let edit_message_id = match &effect {
+                MutatingEffect::Reject {
+                    edit_message_id, ..
+                } => *edit_message_id,
+                _ => None,
+            };
+            LoopOutcome::Reply {
+                update_id: update_id_of(update),
+                chat_id: owner_only_chat(cfg, update),
+                text: execute_effect(state, store, cfg.owner_chat_id, &effect).await,
+                edit_message_id,
+            }
+        }
         Action::Callback { query, effect } => {
             let text = execute_effect(state, store, cfg.owner_chat_id, &effect).await;
             LoopOutcome::CallbackDone {
@@ -1541,8 +2131,21 @@ async fn deliver(cfg: &PollLoopConfig, outcome: &LoopOutcome) {
             update_id,
             chat_id,
             text,
+            edit_message_id,
         } => {
-            if let Err(e) = client.send_message(*chat_id, text).await {
+            // Guided-rejection card (Phase B, decision 0009): when
+            // an edit target is set, the outcome edits the pending
+            // tile in place (buttons consumed via empty markup)
+            // instead of sending a fresh reply message.
+            if let Some(mid) = edit_message_id {
+                let consumed = json!({"inline_keyboard": []});
+                if let Err(e) = client
+                    .edit_message_text_with_markup(*chat_id, *mid, text, Some(&consumed))
+                    .await
+                {
+                    warn!("telegram: guided edit for update {update_id} failed: {e}");
+                }
+            } else if let Err(e) = client.send_message(*chat_id, text).await {
                 warn!("telegram: reply to update {update_id} failed: {e}");
             }
         }
@@ -1557,6 +2160,19 @@ async fn deliver(cfg: &PollLoopConfig, outcome: &LoopOutcome) {
                 .await
             {
                 warn!("telegram: buttons reply to update {update_id} failed: {e}");
+            }
+        }
+        LoopOutcome::ReplyKeyboard {
+            update_id,
+            chat_id,
+            text,
+            markup,
+        } => {
+            if let Err(e) = client
+                .send_message_with_markup(*chat_id, text, markup)
+                .await
+            {
+                warn!("telegram: keyboard reply to update {update_id} failed: {e}");
             }
         }
         LoopOutcome::CallbackDone {
@@ -1601,6 +2217,7 @@ pub fn alert_from_event(ev: &hydra_store::StoredEvent) -> Option<AlertEvent> {
                 .get("expires_at")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            intent: None,
         }),
         "run_state_changed" => {
             let kind = match body.data.get("to_state").and_then(Value::as_str) {
@@ -1613,6 +2230,7 @@ pub fn alert_from_event(ev: &hydra_store::StoredEvent) -> Option<AlertEvent> {
                 run_id,
                 action_hash: body.action_hash.clone(),
                 expires_at: None,
+                intent: None,
             })
         }
         "result_recorded" => {
@@ -1624,6 +2242,7 @@ pub fn alert_from_event(ev: &hydra_store::StoredEvent) -> Option<AlertEvent> {
                 run_id,
                 action_hash: body.action_hash.clone(),
                 expires_at: None,
+                intent: None,
             })
         }
         _ => None,
@@ -1650,12 +2269,21 @@ pub fn render_alert(alert: &AlertEvent) -> String {
                 .as_deref()
                 .map(|e| sanitize(e, 64))
                 .unwrap_or_else(|| "-".to_owned());
+            // Intent line (Phase A, decision 0009): full hash-verified
+            // summary on approval alerts so the owner taps with
+            // knowledge. `intent: None` (pure callers without a
+            // store) renders an explicit unavailable marker — never
+            // silently omitted (the owner must know intent is blind).
+            let intent_line = match alert.intent.as_deref() {
+                Some(i) => format!("\nintent: {}", sanitize(i, 300)),
+                None => "\nintent: intent unavailable".to_owned(),
+            };
             sanitize(
                 &format!(
                     "Hydra alert: run {run_id} needs approval (hash {hash}, \
-                     expires {expires}). Approve: /approve {run_id} {hash}"
+                     expires {expires}).{intent_line}\nApprove with the buttons below, or: /approve {run_id} {hash}"
                 ),
-                500,
+                700,
             )
         }
         AlertKind::DeadLetter => sanitize(
@@ -1665,7 +2293,7 @@ pub fn render_alert(alert: &AlertEvent) -> String {
         AlertKind::NeedsReconciliation => sanitize(
             &format!(
                 "Hydra alert: run {run_id} needs_reconciliation. \
-                 Resolve: /resolve {run_id} succeeded|failed <note>"
+                 Resolve: /resolve {run_id} succeeded|failed (note required)"
             ),
             500,
         ),
@@ -1734,13 +2362,31 @@ where
     F: FnOnce(i64) -> RF,
     RF: std::future::Future<Output = Result<Vec<hydra_store::StoredEvent>, TelegramError>>,
     G: Fn(AlertEvent) -> DF,
-    DF: std::future::Future<Output = Result<(), TelegramError>>,
+    DF: std::future::Future<Output = Result<(String, Option<Value>), TelegramError>>,
 {
     let events = read_events(start_cursor).await?;
     let (alerts, tail) = scan_alerts(&events, start_cursor);
     let mut cursor = start_cursor;
     for (seq, alert) in alerts {
-        deliver(alert).await?;
+        match deliver(alert).await {
+            Ok(_delivery) => {}
+            Err(e) if is_permanent_api_error(&e) => {
+                // Poison guard: a permanently-rejected alert (e.g.
+                // malformed text) must not wedge the cursor forever —
+                // the same alert would fail identically every tick and
+                // block every later alert. Skip past it loudly;
+                // delivery is post-commit and best-effort (§4.14), so
+                // one lost alert beats a silently dead watcher. The
+                // cursor still advances below, exactly like a
+                // delivered alert. Transient failures (5xx/transport)
+                // surface and retry next tick as before.
+                warn!(
+                    "telegram: alert at seq {seq} permanently rejected ({e}); skipping it so\
+                     later alerts are not blocked"
+                );
+            }
+            Err(e) => return Err(e),
+        }
         cursor = seq.max(cursor);
         if let Err(e) = persist_alert_cursor(data_dir, cursor) {
             warn!("telegram: {e}; alert cursor not persisted (may re-alert after restart)");
@@ -1781,9 +2427,11 @@ pub async fn run_alert_watcher(state: Arc<DaemonState>, cfg: PollLoopConfig) {
     loop {
         interval.tick().await;
         let client = cfg.client.clone();
+        let nonces = cfg.nonces.clone();
         let owner = cfg.owner_chat_id;
         let data_dir = cfg.data_dir.clone();
         let store_state = state.clone();
+        let deliver_state = state.clone();
         let pass = run_alert_pass(
             &data_dir,
             cursor,
@@ -1800,11 +2448,43 @@ pub async fn run_alert_watcher(state: Arc<DaemonState>, cfg: PollLoopConfig) {
                         .collect::<Vec<_>>())
                 }
             },
-            move |alert: AlertEvent| {
+            move |mut alert: AlertEvent| {
                 let client = client.clone();
+                let nonces = nonces.clone();
+                let store_state = deliver_state.clone();
                 async move {
+                    // Intent enrichment (Phase A, decision 0009):
+                    // approval alerts carry the hash-verified summary
+                    // derived from the store payload row. Best-effort
+                    // and post-commit (alerts never block the decision
+                    // path, §4.14): any failure degrades to "intent
+                    // unavailable" in the rendered line.
+                    if alert.kind == AlertKind::NeedsApproval {
+                        if let Some(hash) = alert.action_hash.as_deref() {
+                            let store = store_state.store.lock().await;
+                            alert.intent = Some(summarize_intent(&store, hash, 300));
+                        }
+                    }
                     let text = render_alert(&alert);
-                    client.send_message(owner, &text).await
+                    // Approval alerts carry one-tap Approve/Reject
+                    // buttons bound to this run's hash (same nonce
+                    // contract as /pending); other alerts are text.
+                    let markup = match alert.kind {
+                        AlertKind::NeedsApproval => alert
+                            .action_hash
+                            .as_deref()
+                            .map(|hash| approval_buttons_keyboard(&nonces, &alert.run_id, hash)),
+                        _ => None,
+                    };
+                    match &markup {
+                        Some(markup) => {
+                            client
+                                .send_message_with_markup(owner, &text, markup)
+                                .await?;
+                        }
+                        None => client.send_message(owner, &text).await?,
+                    }
+                    Ok((text, markup))
                 }
             },
         )
@@ -1860,6 +2540,12 @@ pub struct AlertEvent {
     pub action_hash: Option<String>,
     /// `approval_requested` expiry (RFC 3339 UTC; approval alerts only).
     pub expires_at: Option<String>,
+    /// Hash-verified intent summary (Phase A, decision 0009:
+    /// approval alerts only; enriched by the alert watcher from the
+    /// store's payload row — see [`summarize_intent`]). `None` for
+    /// non-approval alerts and for callers that project without a
+    /// store (tests, pure scans).
+    pub intent: Option<String>,
 }
 
 /// The three §4.14 alert triggers.

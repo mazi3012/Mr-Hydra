@@ -268,6 +268,14 @@ pub struct RunResponse {
     pub run_id: String,
     pub state: String,
     pub attempt: i64,
+    /// Owner-authored rejection guidance (Phase C, decision
+    /// `0009`): the `approval_rejected.data.note`, sanitized +
+    /// truncated, present only when the run was rejected with a
+    /// note (e.g. a Telegram Guide guided rejection). Absent
+    /// otherwise (`skip_serializing_if = None`). This is feedback
+    /// intended for the submitting agent — never payload/secret data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
 }
 
 /// One run in the `GET /v1/runs` list (Phase 8.1 §4.11 seam):
@@ -1100,11 +1108,40 @@ async fn get_run(
         .get(&run_id)
         .cloned()
         .ok_or_else(|| err_404(&format!("run {run_id} not found")))?;
+    let decision_note = decision_note_for_run(&store, &rec.run_id);
     Ok(Json(RunResponse {
         run_id: rec.run_id,
         state: run_state_str(rec.state).to_owned(),
         attempt: rec.attempt,
+        // Phase C (decision 0009): surface the owner's rejection
+        // note (sanitized + truncated) so the submitting agent
+        // receives the guidance instead of a bare `denied`.
+        decision_note,
     }))
+}
+
+/// The `decision_note` for `GET /v1/runs/{run_id}` (Phase C,
+/// decision `0009`): the latest `approval_rejected.data.note` for
+/// the run, sanitized + truncated to 500 chars, `None` when the run
+/// was never rejected-with-a-note. The note is owner-authored
+/// feedback intended for the agent; it is never payload data.
+fn decision_note_for_run(store: &EventStore, run_id: &str) -> Option<String> {
+    let events = store.read_all().ok()?;
+    let mut note: Option<String> = None;
+    for ev in &events {
+        let Ok(body) = hydra_store::parse_event_body(&ev.body) else {
+            continue;
+        };
+        if body.run_id.as_deref() == Some(run_id) && body.kind == "approval_rejected" {
+            if let Some(raw) = body.data.get("note").and_then(Value::as_str) {
+                let cleaned = telegram::sanitize(raw, 500);
+                if !cleaned.is_empty() {
+                    note = Some(cleaned);
+                }
+            }
+        }
+    }
+    note
 }
 
 /// `POST /v1/runs/{run_id}/approval` (admin): approve or reject.
