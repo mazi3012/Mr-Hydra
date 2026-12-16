@@ -18,6 +18,37 @@ hydra --version                  # hydra 1.0.0
 
 Tagged releases (`v1.0.0`) publish prebuilt tarballs (Linux amd64/arm64, macOS arm64, each with a SHA-256 checksum) via `.github/workflows/release.yml`. A container image is described by [`deploy/Dockerfile`](deploy/Dockerfile) — see [Docker](#docker).
 
+### Direct install from release (no Rust toolchain needed)
+
+Download the prebuilt binary for your platform, verify its checksum, and install to `/usr/local/bin`:
+
+```bash
+# Linux amd64
+curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-linux-amd64.tar.gz
+curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-linux-amd64.tar.gz.sha256
+sha256sum -c hydra-linux-amd64.tar.gz.sha256   # should say OK
+tar -xzf hydra-linux-amd64.tar.gz
+sudo install -m 0755 hydra-linux-amd64 /usr/local/bin/hydra
+rm -f hydra-linux-amd64.tar.gz hydra-linux-amd64.tar.gz.sha256 hydra-linux-amd64
+```
+
+```bash
+# macOS arm64 (Apple Silicon)
+curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-macos-arm64.tar.gz
+curl -sSL -O https://github.com/mazi3012/Mr-Hydra/releases/download/v1.0.0/hydra-macos-arm64.tar.gz.sha256
+sha256sum -c hydra-macos-arm64.tar.gz.sha256   # should say OK
+tar -xzf hydra-macos-arm64.tar.gz
+sudo install -m 0755 hydra-macos-arm64 /usr/local/bin/hydra
+rm -f hydra-macos-arm64.tar.gz hydra-macos-arm64.tar.gz.sha256 hydra-macos-arm64
+```
+
+Verify:
+
+```bash
+hydra --version   # hydra 1.0.0
+hydra --help
+```
+
 ## 60-second check
 
 `hydra init` creates a starter workspace (`hydra.yaml`, `policies/agt.yaml`, `policies/rules.yaml`, plus tokens and a signing key under `.hydra/`, mode 0600) and self-validates it before reporting success. `hydra check` then runs the full decision path — strict parser -> registry -> AGT gate -> Hydra rules -> caps — and prints one explained JSON decision. Exit codes: `0` allow, `1` deny, `2` error, `3` needs approval.
