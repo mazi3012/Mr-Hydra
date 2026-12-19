@@ -4,6 +4,9 @@ All notable changes to Mr Hydra are documented here. This project follows [Seman
 
 ## [Unreleased]
 
+## [1.0.2] — 2026-12-19
+
+
 ### Added
 
 - **Telegram intent summaries (decision 0009, Phase A):** approval cards (alerts, `/pending`, `/run`, short form on `/runs`) now show a human-readable, hash-verified intent line derived from the stored payload — e.g. `payment.create ₹20000.00 to Acme`. The payload bytes are re-hashed (`SHA-256 == action_hash`) before rendering; a mismatch or missing row degrades to an explicit "intent unavailable" (buttons stay; the approval core's hash fence remains authoritative). Post-tap edits preserve the intent line. Owner-chat only; HTTP responses stay redacted apart from the optional `decision_note` below.
