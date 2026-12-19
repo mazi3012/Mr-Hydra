@@ -68,7 +68,7 @@ git clone https://github.com/mazi3012/Mr-Hydra.git
 cd Mr-Hydra
 cargo build --release            # the `hydra` binary lands in target/release/
 export PATH="$PWD/target/release:$PATH"
-hydra --version                  # hydra 1.0.0
+hydra --version                  # hydra 1.0.2
 ```
 
 Tagged releases (`v1.0.0`) publish prebuilt tarballs (Linux amd64/arm64, macOS arm64, each with a SHA-256 checksum) via `.github/workflows/release.yml`. A container image is described by [`deploy/Dockerfile`](deploy/Dockerfile) — see [Docker](#docker).
