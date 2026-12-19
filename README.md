@@ -1,6 +1,61 @@
 # Mr-Hydra
 
+A firewall for AI agents. It checks every action before it runs, and asks a human when it's unsure.
+
 Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions. An agent proposes an action; Hydra validates and evaluates it (Microsoft AGT capability gate + Hydra business rules and spend caps), commits a tamper-evident signed log entry, and only then executes the side effect through an in-process connector. Anything doubtful waits for a human approval — or halts visibly instead of guessing.
+
+<!-- TODO: record with asciinema or screen capture showing the three hydra check outcomes -->
+![Demo: hydra check returns allow, needs_approval, and deny](docs/assets/demo.gif)
+
+[![CI](https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml/badge.svg)](https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/mazi3012/Mr-Hydra?display_name=tag&sort=semver)](https://github.com/mazi3012/Mr-Hydra/releases)
+
+## 60-second check
+
+`hydra init` creates a starter workspace (`hydra.yaml`, `policies/agt.yaml`, `policies/rules.yaml`, plus tokens and a signing key under `.hydra/`, mode 0600) and self-validates it before reporting success. `hydra check` then runs the full decision path — strict parser -> registry -> AGT gate -> Hydra rules -> caps — and prints one explained JSON decision. Exit codes: `0` allow, `1` deny, `2` error, `3` needs approval.
+
+```bash
+mkdir my-hydra && cd my-hydra
+hydra init --dir .
+
+cat > allow.json <<'JSON'
+{"request_id":"q1","type":"payment.create","params":{"amount_minor":980000,"currency":"INR","vendor":"Acme"}}
+JSON
+hydra check allow.json; echo "exit:$?"   # -> allow / normal-payment, exit 0
+
+cat > large.json <<'JSON'
+{"request_id":"q2","type":"payment.create","params":{"amount_minor":1500000,"currency":"INR","vendor":"Acme"}}
+JSON
+hydra check large.json; echo "exit:$?"   # -> needs_approval / large-payment, exit 3
+
+cat > deny.json <<'JSON'
+{"request_id":"q3","type":"payment.create","params":{"amount_minor":1000,"currency":"INR","vendor":"Stranger"}}
+JSON
+hydra check deny.json; echo "exit:$?"    # -> deny / unknown-vendor, exit 1
+```
+
+Why: `Acme` is an approved vendor and 980000 <= 1,000,000 (the starter `normal-payment` rule) -> allow. 1,500,000 trips `large-payment` (> 1,000,000) -> a human must approve. `Stranger` is not in `context.approved_vendors` -> deny. Amounts are integer minor units (paise/cents) — `10000.50` is a parse failure by design, and `amount_minor` is required. Stateless `check` writes nothing and reserves no cap; its cap verdict assumes an empty window. Live rolling caps need the daemon (below).
+
+Test your policies deterministically through the same real pipeline:
+
+```bash
+cat > tests.yaml <<'YAML'
+version: 1
+cases:
+  - name: small-approved-payment
+    action:
+      request_id: test-1
+      type: payment.create
+      params: { amount_minor: 980000, currency: INR, vendor: Acme }
+    expect:
+      decision: allow
+      rule_id: normal-payment
+YAML
+hydra test tests.yaml
+```
+
+The full walkthrough — daemon, approvals, audit verification, workflows, Telegram, and a troubleshooting table — is in [`docs/quickstart.md`](docs/quickstart.md). [`examples/demo.sh`](examples/demo.sh) runs the whole flow non-interactively in a scratch directory.
 
 > **Threat boundary:** Hydra protects against a mistaken or prompt-injected agent that can only reach its HTTP API with an agent token. It does **not** protect against a process with direct OS read/write access to the data directory, signing keys, or connector credentials — run the agent as a separate OS user or container/sandbox. See [`docs/threat-model.md`](docs/threat-model.md).
 
@@ -49,51 +104,7 @@ hydra --version   # hydra 1.0.0  (version is from Cargo.toml; code/features are 
 hydra --help
 ```
 
-## 60-second check
-
-`hydra init` creates a starter workspace (`hydra.yaml`, `policies/agt.yaml`, `policies/rules.yaml`, plus tokens and a signing key under `.hydra/`, mode 0600) and self-validates it before reporting success. `hydra check` then runs the full decision path — strict parser -> registry -> AGT gate -> Hydra rules -> caps — and prints one explained JSON decision. Exit codes: `0` allow, `1` deny, `2` error, `3` needs approval.
-
-```bash
-mkdir my-hydra && cd my-hydra
-hydra init --dir .
-
-cat > allow.json <<'JSON'
-{"request_id":"q1","type":"payment.create","params":{"amount_minor":980000,"currency":"INR","vendor":"Acme"}}
-JSON
-hydra check allow.json; echo "exit:$?"   # -> allow / normal-payment, exit 0
-
-cat > large.json <<'JSON'
-{"request_id":"q2","type":"payment.create","params":{"amount_minor":1500000,"currency":"INR","vendor":"Acme"}}
-JSON
-hydra check large.json; echo "exit:$?"   # -> needs_approval / large-payment, exit 3
-
-cat > deny.json <<'JSON'
-{"request_id":"q3","type":"payment.create","params":{"amount_minor":1000,"currency":"INR","vendor":"Stranger"}}
-JSON
-hydra check deny.json; echo "exit:$?"    # -> deny / unknown-vendor, exit 1
-```
-
-Why: `Acme` is an approved vendor and 980000 <= 1,000,000 (the starter `normal-payment` rule) -> allow. 1,500,000 trips `large-payment` (> 1,000,000) -> a human must approve. `Stranger` is not in `context.approved_vendors` -> deny. Amounts are integer minor units (paise/cents) — `10000.50` is a parse failure by design, and `amount_minor` is required. Stateless `check` writes nothing and reserves no cap; its cap verdict assumes an empty window. Live rolling caps need the daemon (below).
-
-Test your policies deterministically through the same real pipeline:
-
-```bash
-cat > tests.yaml <<'YAML'
-version: 1
-cases:
-  - name: small-approved-payment
-    action:
-      request_id: test-1
-      type: payment.create
-      params: { amount_minor: 980000, currency: INR, vendor: Acme }
-    expect:
-      decision: allow
-      rule_id: normal-payment
-YAML
-hydra test tests.yaml
-```
-
-The full walkthrough — daemon, approvals, audit verification, workflows, Telegram, and a troubleshooting table — is in [`docs/quickstart.md`](docs/quickstart.md). [`examples/demo.sh`](examples/demo.sh) runs the whole flow non-interactively in a scratch directory.
+> **Version note:** The `hydra` binary reports the version from `Cargo.toml` (1.0.0). The authoritative download version is the GitHub release tag (v1.0.1); both reference the same build.
 
 ## Daemon, approvals, and the signed audit log
 

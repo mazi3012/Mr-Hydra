@@ -32,7 +32,7 @@ use hydra_store::{
 use rand::RngCore;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_yaml::{Mapping, Value};
+use serde_yaml::Value;
 use thiserror::Error;
 
 /// Terminal-only startup banner for `init`/`serve` (owner-approved
@@ -264,6 +264,10 @@ head_path: ./.hydra/head.json
 listen: 127.0.0.1:8080
 agt_policy: policies/agt.yaml
 rules: policies/rules.yaml
+telegram:
+  # enabled: false by default (unconfigured projects stay fail-closed).
+  # Run `hydra telegram setup` to enable it (provide token + owner chat id).
+  enabled: false
 
 actions:
   payment.create:
@@ -1665,38 +1669,73 @@ fn cmd_telegram_setup(
     );
     Ok(exit::OK)
 }
-
-/// Ensure `telegram:` block exists and `enabled: true` in `hydra.yaml`.
-/// Creates the block if absent; sets `enabled: true` if present.
-/// Preserves all other keys and formatting as much as serde_yaml allows.
 fn enable_telegram_in_yaml(config_path: &Path) -> Result<(), String> {
-    let content = std::fs::read_to_string(config_path)
-        .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
+    // Ensure the parent directory exists (it may not if hydra.yaml is brand new).
+    if let Some(parent) = config_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let already_existed = config_path.exists();
+
+    let content = if already_existed {
+        std::fs::read_to_string(config_path)
+            .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?
+    } else {
+        // Create a fresh config with telegram.enabled: true
+        // (use a static str to avoid format! brace issues)
+        static INITIAL_HYDRA_YAML: &str = r#"version: 1
+data_dir: ./.hydra
+head_path: ./.hydra/head.json
+listen: 127.0.0.1:8080
+agt_policy: policies/agt.yaml
+rules: policies/rules.yaml
+telegram:
+  enabled: true
+  # enabled: false by default (unconfigured projects stay fail-closed).
+  # Run `hydra telegram setup` to re-provide token + owner chat id.
+actions:
+  payment.create:
+    default: deny          # fallback when no Hydra rule matches
+    connector: ledger
+    params:
+      amount_minor: { type: integer, required: true }
+      currency: { type: string, required: true }
+      memo: { type: string, required: false }
+"#;
+        INITIAL_HYDRA_YAML.to_owned()
+    };
+
     let mut value: Value = serde_yaml::from_str(&content)
         .map_err(|e| format!("cannot parse {}: {e}", config_path.display()))?;
-    let telegram = Mapping::from_iter([
-        ("enabled".into(), Value::Bool(true)),
-        (
-            "token_env".into(),
-            Value::String("HYDRA_TELEGRAM_BOT_TOKEN".into()),
-        ),
-        ("poll_timeout_secs".into(), Value::Number(30.into())),
-    ]);
-    value
+
+    // Ensure the root is a mapping (YAML mapping).
+    let root = value
         .as_mapping_mut()
-        .ok_or_else(|| format!("{} is not a YAML mapping", config_path.display()))?
-        .insert("telegram".into(), Value::Mapping(telegram));
+        .ok_or_else(|| format!("{} is not a YAML mapping", config_path.display()))?;
+
+    // Ensure or create the `telegram:` sub-mapping, preserving existing fields.
+    if root.get("telegram").is_none() {
+        root.insert(
+            "telegram".into(),
+            Value::Mapping(serde_yaml::Mapping::new()),
+        );
+    }
+    // Now safely set enabled: true, preserving any other fields already present.
+    if let Some(telegram_map) = root.get_mut("telegram").and_then(|v| v.as_mapping_mut()) {
+        let _ = telegram_map.insert("enabled".into(), Value::Bool(true));
+    }
+
     let out = serde_yaml::to_string(&value).map_err(|e| format!("cannot serialize yaml: {e}"))?;
     std::fs::write(config_path, out)
         .map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
+
+    if already_existed {
+        eprintln!("Updated hydra.yaml (telegram.enabled: true). Run 'hydra serve' to start.");
+    } else {
+        eprintln!("Created hydra.yaml with telegram.enabled: true (from `hydra telegram setup`). Run 'hydra serve' to start.");
+    }
     Ok(())
 }
-
-/// Discover the owner chat id via `getUpdates`: poll (short timeout)
-/// for a private-chat message (normally `/start`) for up to 60 s
-/// (§4.14). The first private chat that messages the bot is the
-/// owner candidate; setup then proves reachability via the test
-/// `sendMessage` before anything is written.
 fn discover_owner_chat(
     rt: &tokio::runtime::Runtime,
     client: &hydra_server::telegram::BotClient,
