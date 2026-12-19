@@ -253,7 +253,7 @@ mod tests {
             "  ██  ██  ██   ██  ██       ██   ██     ███     ██   ██   ██  ██    ██   ██ \n",
             "  ██      ██   ██   ██      ██   ██     ███     ██████    ██   ██   ██   ██ \n",
             "\n",
-            "Mr-Hydra 1.0.0\n",
+            "Mr-Hydra 1.0.2\n",
             "Policy firewall • Signed audit • Fail-closed\n",
             "\n",
             "✓ Policies loaded\n",
