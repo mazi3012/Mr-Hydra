@@ -100,11 +100,11 @@ rm -f hydra-macos-arm64.tar.gz hydra-macos-arm64.tar.gz.sha256 hydra-macos-arm64
 Verify:
 
 ```bash
-hydra --version   # hydra 1.0.0  (version is from Cargo.toml; code/features are v1.0.1)
+hydra --version   # hydra 1.0.2  (version is from Cargo.toml; code/features are v1.0.2)
 hydra --help
 ```
 
-> **Version note:** The `hydra` binary reports the version from `Cargo.toml` (1.0.0). The authoritative download version is the GitHub release tag (v1.0.1); both reference the same build.
+> **Version note:** The `hydra` binary reports the version from `Cargo.toml` (1.0.2). The authoritative download version is the GitHub release tag (v1.0.2); both reference the same build.
 
 ## Daemon, approvals, and the signed audit log
 
