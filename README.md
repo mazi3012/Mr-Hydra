@@ -10,6 +10,7 @@ Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtim
 [![CI](https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml/badge.svg)](https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/mazi3012/Mr-Hydra?display_name=tag&sort=semver)](https://github.com/mazi3012/Mr-Hydra/releases)
+<a href="https://www.producthunt.com/products/mr-hydra?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-mr-hydra" target="_blank" rel="noopener noreferrer"><img alt="Mr-Hydra - A firewall for AI agents that asks you before risky actions | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1373324&amp;theme=light&amp;t=1797850137770"></a>
 
 ## 60-second check
 
