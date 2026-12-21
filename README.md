@@ -62,19 +62,9 @@ The full walkthrough — daemon, approvals, audit verification, workflows, Teleg
 
 ## Install
 
-You need a Rust toolchain >= 1.81 (the workspace MSRV; any recent stable via rustup works). The first build takes about 2 minutes.
+Choose one of the two ways to install Mr-Hydra:
 
-```bash
-git clone https://github.com/mazi3012/Mr-Hydra.git
-cd Mr-Hydra
-cargo build --release            # the `hydra` binary lands in target/release/
-export PATH="$PWD/target/release:$PATH"
-hydra --version                  # hydra 1.0.2
-```
-
-Tagged releases (`v1.0.0`) publish prebuilt tarballs (Linux amd64/arm64, macOS arm64, each with a SHA-256 checksum) via `.github/workflows/release.yml`. A container image is described by [`deploy/Dockerfile`](deploy/Dockerfile) — see [Docker](#docker).
-
-### Direct install from release (no Rust toolchain needed)
+### 1. Direct install from release (recommended & fastest — no Rust toolchain needed)
 
 Download the prebuilt binary for the latest release (`v1.0.2`) for your platform, verify its checksum, and install to `/usr/local/bin`. **Always download both the binary and checksum from the same release tag.**
 
@@ -104,6 +94,22 @@ Verify:
 hydra --version   # hydra 1.0.2
 hydra --help
 ```
+
+---
+
+### 2. Build from source (requires Rust toolchain >= 1.81)
+
+If you want to build from source or contribute:
+
+```bash
+git clone https://github.com/mazi3012/Mr-Hydra.git
+cd Mr-Hydra
+cargo build --release            # the `hydra` binary lands in target/release/
+export PATH="$PWD/target/release:$PATH"
+hydra --version                  # hydra 1.0.2
+```
+
+Tagged releases publish prebuilt tarballs (Linux amd64/arm64, macOS arm64, each with a SHA-256 checksum) via `.github/workflows/release.yml`. A container image is described by [`deploy/Dockerfile`](deploy/Dockerfile) — see [Docker](#docker).
 
 > **Version note:** The `hydra` binary reports the version from `Cargo.toml` (1.0.2). The authoritative download version is the GitHub release tag (v1.0.2); both reference the same build.
 
