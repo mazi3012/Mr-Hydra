@@ -7,10 +7,12 @@ Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtim
 <!-- TODO: record with asciinema or screen capture showing the three hydra check outcomes -->
 ![Demo: hydra check returns allow, needs_approval, and deny](docs/assets/demo.gif)
 
-[![CI](https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml/badge.svg)](https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/github/v/release/mazi3012/Mr-Hydra?display_name=tag&sort=semver)](https://github.com/mazi3012/Mr-Hydra/releases)
-<a href="https://www.producthunt.com/products/mr-hydra?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-mr-hydra" target="_blank" rel="noopener noreferrer"><img alt="Mr-Hydra - A firewall for AI agents that asks you before risky actions | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1373324&amp;theme=light&amp;t=1797850137770"></a>
+<p align="left">
+  <a href="https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml"><img src="https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg" alt="License"></a>
+  <a href="https://github.com/mazi3012/Mr-Hydra/releases"><img src="https://img.shields.io/github/v/release/mazi3012/Mr-Hydra?display_name=tag&amp;sort=semver" alt="Latest Release"></a>
+  <a href="https://www.producthunt.com/products/mr-hydra?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-mr-hydra" target="_blank" rel="noopener noreferrer"><img src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1373324&amp;theme=light&amp;t=1797850137770" alt="Mr-Hydra - A firewall for AI agents that asks you before risky actions | Product Hunt" style="height: 20px; width: auto;" height="20" /></a>
+</p>
 
 ## 60-second check
 
