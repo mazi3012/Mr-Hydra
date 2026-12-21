@@ -41,12 +41,14 @@ jobs:
         run: |
           mkdir -p dist staging
           cp target/${{ matrix.target }}/release/hydra dist/${{ matrix.artifact }}
-          (cd dist && shasum -a 256 ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256)
-          tar -czf staging/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }} ${{ matrix.artifact }}.sha256
+          tar -czf staging/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
+          (cd staging && sha256sum ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256)
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: staging/${{ matrix.artifact }}.tar.gz
+          path: |
+            staging/${{ matrix.artifact }}.tar.gz
+            staging/${{ matrix.artifact }}.tar.gz.sha256
 
   publish:
     name: publish GitHub release
