@@ -5,7 +5,7 @@ A firewall for AI agents. It checks every action before it runs, and asks a huma
 Mr Hydra is a single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions. An agent proposes an action; Hydra validates and evaluates it (Microsoft AGT capability gate + Hydra business rules and spend caps), commits a tamper-evident signed log entry, and only then executes the side effect through an in-process connector. Anything doubtful waits for a human approval — or halts visibly instead of guessing.
 
 <!-- TODO: record with asciinema or screen capture showing the three hydra check outcomes -->
-![Demo: hydra check returns allow, needs_approval, and deny](docs/assets/demo.gif)
+
 
 <p align="left">
   <a href="https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml"><img src="https://github.com/mazi3012/Mr-Hydra/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
