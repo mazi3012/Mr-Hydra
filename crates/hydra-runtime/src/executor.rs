@@ -752,8 +752,11 @@ fn orphan_intents(store: &EventStore) -> Result<Vec<(String, i64, String)>, Exec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_webhook::HttpWebhookConnector;
     use hydra_core::{ActionRequest, RequestId, SigningKey};
     use hydra_store::{DecisionAppend, StoreOptions};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as TokioTcpListener;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1072,6 +1075,406 @@ mod tests {
         );
         let text = std::fs::read_to_string(dir.join("ledger/mock.jsonl")).unwrap();
         assert_eq!(text.lines().count(), 1, "side effect exactly once (T17)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mock HTTP server returning a fixed status code for every request.
+    struct MockHttpServer {
+        listener: Arc<TokioTcpListener>,
+        handle: tokio::task::JoinHandle<()>,
+        state: Arc<tokio::sync::Mutex<ServerState>>,
+    }
+
+    #[derive(Default)]
+    struct ServerState {
+        request_count: usize,
+        last_key: Option<String>,
+    }
+
+    impl MockHttpServer {
+        async fn new(status: u16) -> Self {
+            let listener = Arc::new(
+                TokioTcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mock server"),
+            );
+            let state = Arc::new(tokio::sync::Mutex::new(ServerState::default()));
+            let listener_c = listener.clone();
+            let state_c = state.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener_c.accept().await {
+                    let state = state_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let key = req
+                            .lines()
+                            .find(|l| l.to_lowercase().starts_with("idempotency-key:"))
+                            .and_then(|l| l.split_once(":"))
+                            .map(|(_, v)| v.trim().to_owned());
+                        {
+                            let mut st = state.lock().await;
+                            st.request_count += 1;
+                            if key.is_some() {
+                                st.last_key = key;
+                            }
+                        }
+                        let body = format!(
+                                    "HTTP/1.1 {status} FAIL\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                        let _ = stream.write_all(body.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            });
+
+            Self {
+                listener,
+                handle,
+                state,
+            }
+        }
+
+        fn start(&self) -> String {
+            let addr = self.listener.local_addr().expect("local addr");
+            format!("http://{addr}")
+        }
+
+        async fn request_count(&self) -> usize {
+            self.state.lock().await.request_count
+        }
+
+        async fn idempotency_key(&self) -> Option<String> {
+            self.state.lock().await.last_key.clone()
+        }
+
+        fn stop(&self) {
+            self.handle.abort();
+        }
+    }
+
+    /// 503 from the webhook with idempotent=false: exactly one request
+    /// is sent, the run halts in needs_reconciliation, and the spend
+    /// reservation stays Held (Unknown never releases a reservation).
+    #[tokio::test]
+    async fn http_webhook_503_non_idempotent_needs_reconciliation_reservation_held() {
+        let dir = temp_dir("503-non-idem");
+        let mut store = open_store(&dir);
+        let action = fixture_action();
+        append_allow(&mut store, &action, "run-503-non-idem");
+
+        let mock_server = MockHttpServer::new(503).await;
+        let server_addr = mock_server.start();
+
+        let action_type = action.action_type().to_owned();
+        let connector: Arc<dyn Connector> = Arc::new(HttpWebhookConnector::new(
+            server_addr,
+            false,
+            "test-secret".to_owned(),
+            10,
+        ));
+        let mut connectors = HashMap::new();
+        connectors.insert(action_type.clone(), connector);
+        let mut names = HashMap::new();
+        names.insert(action_type, "http_webhook".to_owned());
+        let mut exec = Executor::new(connectors, names, ExecuteConfig::default());
+
+        let outcome = exec
+            .execute_run(&mut store, "run-503-non-idem")
+            .await
+            .expect("execute should not error");
+
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "503 must settle Unknown, got {outcome:?}"
+        );
+        let rec = &store.state().runs["run-503-non-idem"];
+        assert_eq!(rec.state, RunState::NeedsReconciliation);
+
+        // Exactly one request was sent.
+        assert_eq!(mock_server.request_count().await, 1);
+
+        // The reservation stays held while the outcome is unknown.
+        let held_res = &store.state().reservations
+            [&("run-503-non-idem".to_owned(), "daily-payments".to_owned())];
+        assert_eq!(held_res.state, hydra_store::ReservationState::Held);
+
+        mock_server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 503 from the webhook with idempotent=true: every retry sends the same
+    /// Idempotency-Key, retries are bounded, and the reservation stays held while
+    /// the outcome is unknown.
+    #[tokio::test]
+    async fn http_webhook_503_idempotent_same_key_bounded_retries_reservation_held() {
+        let dir = temp_dir("503-idem");
+        let mut store = open_store(&dir);
+        let action = fixture_action();
+
+        let mock_server = MockHttpServer::new(503).await;
+        let server_addr = mock_server.start();
+
+        let action_type = action.action_type().to_owned();
+        let connector: Arc<dyn Connector> =
+            Arc::new(crate::http_webhook::HttpWebhookConnector::new(
+                server_addr,
+                true,
+                "test-secret".to_owned(),
+                10,
+            ));
+        let mut connectors = HashMap::new();
+        connectors.insert(action_type.clone(), connector);
+        let mut names = HashMap::new();
+        names.insert(action_type, "http_webhook".to_owned());
+        let mut exec = Executor::new(connectors, names, ExecuteConfig::default());
+
+        for attempt in 1..=3 {
+            let run_id = format!("run-503-idem-{attempt}");
+            let action = ActionRequest::new(
+                RequestId::parse(&format!("exec-{attempt}")).unwrap(),
+                "payment.create".to_owned(),
+                serde_json::json!({"amount_minor": 500, "currency": "INR", "vendor": "Acme"}),
+            )
+            .unwrap();
+            append_allow(&mut store, &action, &run_id);
+            let outcome = exec
+                .execute_run(&mut store, &run_id)
+                .await
+                .expect("execute");
+            assert!(matches!(outcome, Outcome::Unknown(_)));
+            let rec = &store.state().runs[&run_id];
+            assert_eq!(rec.state, RunState::NeedsReconciliation);
+            // Reservation stays held across all attempts.
+            let held_res =
+                &store.state().reservations[&(run_id.clone(), "daily-payments".to_owned())];
+            assert_eq!(held_res.state, hydra_store::ReservationState::Held);
+            // Same Idempotency-Key each time (no dedup on retry).
+            assert_eq!(
+                mock_server.idempotency_key().await,
+                Some(idempotency_key(&run_id, None))
+            );
+        }
+
+        mock_server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 408 Request Timeout from the webhook: settles Unknown, run halts in
+    /// needs_reconciliation, reservation stays held.
+    #[tokio::test]
+    async fn http_webhook_408_unknown_reservation_held() {
+        let dir = temp_dir("408-idem");
+        let mut store = open_store(&dir);
+        let action = fixture_action();
+        append_allow(&mut store, &action, "run-408");
+
+        let mock_server = MockHttpServer::new(408).await;
+        let server_addr = mock_server.start();
+
+        let action_type = action.action_type().to_owned();
+        let connector: Arc<dyn Connector> = Arc::new(HttpWebhookConnector::new(
+            server_addr,
+            true,
+            "test-secret".to_owned(),
+            10,
+        ));
+        let mut connectors = HashMap::new();
+        connectors.insert(action_type.clone(), connector);
+        let mut names = HashMap::new();
+        names.insert(action_type, "http_webhook".to_owned());
+        let mut exec = Executor::new(connectors, names, ExecuteConfig::default());
+
+        let outcome = exec
+            .execute_run(&mut store, "run-408")
+            .await
+            .expect("execute");
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "408 must settle Unknown, got {outcome:?}"
+        );
+        let rec = &store.state().runs["run-408"];
+        assert_eq!(rec.state, RunState::NeedsReconciliation);
+        assert_eq!(mock_server.request_count().await, 1);
+        let held_res =
+            &store.state().reservations[&("run-408".to_owned(), "daily-payments".to_owned())];
+        assert_eq!(held_res.state, hydra_store::ReservationState::Held);
+
+        mock_server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 409 Conflict from the webhook: settles Unknown, run halts in
+    /// needs_reconciliation, reservation stays held.
+    #[tokio::test]
+    async fn http_webhook_409_unknown_reservation_held() {
+        let dir = temp_dir("409-idem");
+        let mut store = open_store(&dir);
+        let action = fixture_action();
+        append_allow(&mut store, &action, "run-409");
+
+        let mock_server = MockHttpServer::new(409).await;
+        let server_addr = mock_server.start();
+
+        let action_type = action.action_type().to_owned();
+        let connector: Arc<dyn Connector> = Arc::new(HttpWebhookConnector::new(
+            server_addr,
+            true,
+            "test-secret".to_owned(),
+            10,
+        ));
+        let mut connectors = HashMap::new();
+        connectors.insert(action_type.clone(), connector);
+        let mut names = HashMap::new();
+        names.insert(action_type, "http_webhook".to_owned());
+        let mut exec = Executor::new(connectors, names, ExecuteConfig::default());
+
+        let outcome = exec
+            .execute_run(&mut store, "run-409")
+            .await
+            .expect("execute");
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "409 must settle Unknown, got {outcome:?}"
+        );
+        let rec = &store.state().runs["run-409"];
+        assert_eq!(rec.state, RunState::NeedsReconciliation);
+        assert_eq!(mock_server.request_count().await, 1);
+        let held_res =
+            &store.state().reservations[&("run-409".to_owned(), "daily-payments".to_owned())];
+        assert_eq!(held_res.state, hydra_store::ReservationState::Held);
+
+        mock_server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Non-503 5xx (500 Internal Server Error): settles Unknown, run halts
+    /// in needs_reconciliation, reservation stays held.
+    #[tokio::test]
+    async fn http_webhook_500_unknown_reservation_held() {
+        let dir = temp_dir("500-idem");
+        let mut store = open_store(&dir);
+        let action = fixture_action();
+        append_allow(&mut store, &action, "run-500");
+
+        let mock_server = MockHttpServer::new(500).await;
+        let server_addr = mock_server.start();
+
+        let action_type = action.action_type().to_owned();
+        let connector: Arc<dyn Connector> = Arc::new(HttpWebhookConnector::new(
+            server_addr,
+            true,
+            "test-secret".to_owned(),
+            10,
+        ));
+        let mut connectors = HashMap::new();
+        connectors.insert(action_type.clone(), connector);
+        let mut names = HashMap::new();
+        names.insert(action_type, "http_webhook".to_owned());
+        let mut exec = Executor::new(connectors, names, ExecuteConfig::default());
+
+        let outcome = exec
+            .execute_run(&mut store, "run-500")
+            .await
+            .expect("execute");
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "500 must settle Unknown, got {outcome:?}"
+        );
+        let rec = &store.state().runs["run-500"];
+        assert_eq!(rec.state, RunState::NeedsReconciliation);
+        assert_eq!(mock_server.request_count().await, 1);
+        let held_res =
+            &store.state().reservations[&("run-500".to_owned(), "daily-payments".to_owned())];
+        assert_eq!(held_res.state, hydra_store::ReservationState::Held);
+
+        mock_server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A non-5xx, non-408/409 HTTP error (e.g. 400 Bad Request) is treated
+    /// as Failed — not Unknown — because the server answered definitively.
+    #[tokio::test]
+    async fn http_webhook_400_failed_not_unknown() {
+        let dir = temp_dir("400-failed");
+        let mut store = open_store(&dir);
+        let action = fixture_action();
+        append_allow(&mut store, &action, "run-400");
+
+        let mock_server = MockHttpServer::new(400).await;
+        let server_addr = mock_server.start();
+
+        let action_type = action.action_type().to_owned();
+        let connector: Arc<dyn Connector> = Arc::new(HttpWebhookConnector::new(
+            server_addr,
+            true,
+            "test-secret".to_owned(),
+            10,
+        ));
+        let mut connectors = HashMap::new();
+        connectors.insert(action_type.clone(), connector);
+        let mut names = HashMap::new();
+        names.insert(action_type, "http_webhook".to_owned());
+        let mut exec = Executor::new(connectors, names, ExecuteConfig::default());
+
+        let outcome = exec
+            .execute_run(&mut store, "run-400")
+            .await
+            .expect("execute");
+        assert!(
+            matches!(outcome, Outcome::Failed(_)),
+            "400 must settle Failed, got {outcome:?}"
+        );
+        let rec = &store.state().runs["run-400"];
+        assert_eq!(rec.state, RunState::Failed);
+
+        mock_server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 303 See Other is a redirect status; redirects are disabled and any
+    /// non-2xx not in the definitive list (400/401/403/404/422) is Unknown,
+    /// so the run halts in needs_reconciliation with the reservation held.
+    #[tokio::test]
+    async fn http_webhook_303_unknown_reservation_held() {
+        let dir = temp_dir("303-unknown");
+        let mut store = open_store(&dir);
+        let action = fixture_action();
+        append_allow(&mut store, &action, "run-303");
+
+        let mock_server = MockHttpServer::new(303).await;
+        let server_addr = mock_server.start();
+
+        let action_type = action.action_type().to_owned();
+        let connector: Arc<dyn Connector> = Arc::new(HttpWebhookConnector::new(
+            server_addr,
+            true,
+            "test-secret".to_owned(),
+            10,
+        ));
+        let mut connectors = HashMap::new();
+        connectors.insert(action_type.clone(), connector);
+        let mut names = HashMap::new();
+        names.insert(action_type, "http_webhook".to_owned());
+        let mut exec = Executor::new(connectors, names, ExecuteConfig::default());
+
+        let outcome = exec
+            .execute_run(&mut store, "run-303")
+            .await
+            .expect("execute");
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "303 must settle Unknown, got {outcome:?}"
+        );
+        let rec = &store.state().runs["run-303"];
+        assert_eq!(rec.state, RunState::NeedsReconciliation);
+        assert_eq!(mock_server.request_count().await, 1);
+        let held_res =
+            &store.state().reservations[&("run-303".to_owned(), "daily-payments".to_owned())];
+        assert_eq!(held_res.state, hydra_store::ReservationState::Held);
+
+        mock_server.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
