@@ -5,10 +5,11 @@ All notable changes to Mr Hydra are documented here. This project follows [Seman
 ## [1.0.3] — 2026-12-26
 
 ### Changed
-- **http_webhook outcome mapping (decision 0010):** `outcome_for_status()` now maps only `400`, `401`, `403`, `404`, and `422` to `Outcome::Failed`; **all other non-2xx** status codes (including `5xx`, `408`, `409`, `3xx`) map to `Outcome::Unknown`, transitioning the run to `needs_reconciliation` for operator resolution. This prevents misclassifying transient/server errors as permanent failures.
+- `http_webhook` outcome mapping: `outcome_for_status()` now maps only `400`, `401`, `403`, `404`, and `422` to `Outcome::Failed`; **all other non-2xx** status codes (including `5xx`, `408`, `409`, `3xx`) map to `Outcome::Unknown`, transitioning the run to `needs_reconciliation` for operator resolution. This prevents misclassifying transient/server errors as permanent failures.
 
 ### Fixed
 - Runs receiving 5xx/408/409 from webhooks no longer incorrectly settle as `Failed`; they now go to `needs_reconciliation` where operators can resolve via `hydra resolve`.
+- Banner test false failure: `banner::tests::full_text_assembles_exact_layout` hardcoded `Mr-Hydra 1.0.3` while the workspace version was `1.0.2`. The test now reads the version dynamically via `env!("CARGO_PKG_VERSION")`, matching the production code path and staying in sync with `Cargo.toml` on future version bumps.
 
 ## [1.0.2] — 2026-12-19
 

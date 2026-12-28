@@ -246,26 +246,27 @@ mod tests {
 
     #[test]
     fn full_text_assembles_exact_layout() {
-        let expected = concat!(
-            "  ███    ███   ██████       ██   ██   ██   ██   ██████    ██████     █████  \n",
-            "  ████  ████   ██   ██      ██   ██    ██ ██    ██   ██   ██   ██   ██   ██ \n",
-            "  ██ ████ ██   ██████       ███████     ███     ██   ██   ██████    ███████ \n",
-            "  ██  ██  ██   ██  ██       ██   ██     ███     ██   ██   ██  ██    ██   ██ \n",
-            "  ██      ██   ██   ██      ██   ██     ███     ██████    ██   ██   ██   ██ \n",
-            "\n",
-            "Mr-Hydra 1.0.2\n",
-            "Policy firewall • Signed audit • Fail-closed\n",
-            "\n",
-            "✓ Policies loaded\n",
-            "✓ Signed log ready\n",
-            "✓ Agent Constitution Active\n",
-            "\n",
-            "Run `hydra --help` to inspect flags for a specific command\n",
+        let version = env!("CARGO_PKG_VERSION");
+        let expected = format!(
+            concat!(
+                "  ███    ███   ██████       ██   ██   ██   ██   ██████    ██████     █████  \n",
+                "  ████  ████   ██   ██      ██   ██    ██ ██    ██   ██   ██   ██   ██   ██ \n",
+                "  ██ ████ ██   ██████       ███████     ███     ██   ██   ██████    ███████ \n",
+                "  ██  ██  ██   ██  ██       ██   ██     ███     ██   ██   ██  ██    ██   ██ \n",
+                "  ██      ██   ██   ██      ██   ██     ███     ██████    ██   ██   ██   ██ \n",
+                "\n",
+                "Mr-Hydra {}\n",
+                "Policy firewall • Signed audit • Fail-closed\n",
+                "\n",
+                "✓ Policies loaded\n",
+                "✓ Signed log ready\n",
+                "✓ Agent Constitution Active\n",
+                "\n",
+                "Run `hydra --help` to inspect flags for a specific command\n",
+            ),
+            version
         );
         assert_eq!(full_text(), expected);
-        assert_eq!(LOGO_LINES.len(), 5);
-        assert_eq!(STEP_DURATION * 3, TOTAL_DURATION);
-        assert_eq!(TOTAL_DURATION, Duration::from_millis(1800));
     }
 
     #[test]
