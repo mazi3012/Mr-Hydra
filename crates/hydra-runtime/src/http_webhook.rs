@@ -11,9 +11,9 @@
 //! fails startup if it is unset (§4.2 "loaded at startup, never from
 //! YAML"). It is never re-read per execution.
 //!
-//! Outcome mapping: 2xx → `Success`; any other HTTP status → `Failed`
-//! (the server answered, so the side effect is confirmed not done);
-//! transport error/timeout → `Unknown` (the request may have landed).
+//! Outcome mapping: 2xx → `Success`; only 400, 401, 403, 404, 422 → `Failed`
+//! (definitive client/server errors); all other non-2xx → `Unknown`
+//! (reconciliation needed); transport error/timeout → `Unknown`.
 
 use std::time::Duration;
 
@@ -71,6 +71,19 @@ impl HttpWebhookConnector {
             "request_id": action.request_id().as_str(),
         })
     }
+
+    /// Map a non-success HTTP status code to an [`Outcome`].
+    ///
+    /// Only 400, 401, 403, 404, 422 are `Failed` (definitive error);
+    /// all other non-2xx are `Unknown` (reconciliation needed).
+    fn outcome_for_status(code: u16) -> Outcome {
+        let definitive = matches!(code, 400 | 401 | 403 | 404 | 422);
+        if definitive {
+            Outcome::Failed(format!("webhook returned HTTP {code}"))
+        } else {
+            Outcome::Unknown(format!("webhook returned HTTP {code} (outcome unknown)"))
+        }
+    }
 }
 
 #[async_trait]
@@ -104,9 +117,7 @@ impl Connector for HttpWebhookConnector {
                 crate::failpoint!("after_side_effect");
                 Outcome::Success(status_value)
             }
-            Ok(resp) => {
-                Outcome::Failed(format!("webhook returned HTTP {}", resp.status().as_u16()))
-            }
+            Ok(resp) => Self::outcome_for_status(resp.status().as_u16()),
             Err(e) => Outcome::Unknown(format!("http request failed: {e}")),
         }
     }
@@ -161,5 +172,63 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(c.execute(&action, "k").await, Outcome::Unknown(_)));
+    }
+
+    #[test]
+    fn http_5xx_is_unknown() {
+        // 5xx server errors map to Unknown -> reconciliation.
+        for code in [500, 502, 503, 504] {
+            let outcome = HttpWebhookConnector::outcome_for_status(code);
+            assert!(
+                matches!(outcome, Outcome::Unknown(_)),
+                "status {code} should be Unknown, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_408_timeout_is_unknown() {
+        let outcome = HttpWebhookConnector::outcome_for_status(408);
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "status 408 should be Unknown, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn http_409_conflict_is_unknown() {
+        let outcome = HttpWebhookConnector::outcome_for_status(409);
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "status 409 should be Unknown, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn http_other_non2xx_is_failed() {
+        // Only 400, 401, 403, 404, 422 are definitive errors -> Failed.
+        for code in [400, 401, 403, 404, 422] {
+            let outcome = HttpWebhookConnector::outcome_for_status(code);
+            assert!(
+                matches!(outcome, Outcome::Failed(_)),
+                "status {code} should be Failed, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_all_other_non2xx_is_unknown() {
+        // Every other non-2xx code (3xx, 5xx, 408, 409, 5xx new codes, etc.)
+        // maps to Unknown -> reconciliation needed.
+        for code in [
+            301, 302, 303, 307, 308, 405, 406, 407, 408, 409, 410, 418, 428, 429, 500, 501, 502,
+            503, 504, 505, 511, 598,
+        ] {
+            let outcome = HttpWebhookConnector::outcome_for_status(code);
+            assert!(
+                matches!(outcome, Outcome::Unknown(_)),
+                "status {code} should be Unknown, got {outcome:?}"
+            );
+        }
     }
 }
