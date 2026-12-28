@@ -22,7 +22,7 @@ panic = "unwind"
 version = "1.0.3"
 edition = "2021"
 rust-version = "1.81" # raised from 1.70 in Phase 1.4: agentmesh 4.0.0 pins ed25519-dalek =2.2.0, which requires rust 1.81
-license = "FSL-1.1-ALv2"
+license = "Apache-2.0"
 authors = ["Mazidur Rahman"]
 repository = "https://github.com/mazi3012/Mr-Hydra"
 description = "Mr Hydra — single-binary Rust policy firewall and crash-safe execution runtime for AI agent actions (Microsoft AGT + Hydra Stateful Runtime)"

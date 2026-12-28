@@ -11,6 +11,10 @@ All notable changes to Mr Hydra are documented here. This project follows [Seman
 - Runs receiving 5xx/408/409 from webhooks no longer incorrectly settle as `Failed`; they now go to `needs_reconciliation` where operators can resolve via `hydra resolve`.
 - Banner test false failure: `banner::tests::full_text_assembles_exact_layout` hardcoded `Mr-Hydra 1.0.3` while the workspace version was `1.0.2`. The test now reads the version dynamically via `env!("CARGO_PKG_VERSION")`, matching the production code path and staying in sync with `Cargo.toml` on future version bumps.
 
+### Changed
+
+- **License change to Apache-2.0:** the repository is now licensed under the Apache License, Version 2.0 (`LICENSE`). The Microsoft AGT (`agentmesh`, MIT) attribution and its MIT license text are preserved in `NOTICE`. Apache-2.0 applies from this change onward; earlier releases keep their original terms.
+
 ## [1.0.2] — 2026-12-19
 
 
