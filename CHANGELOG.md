@@ -4,6 +4,10 @@ All notable changes to Mr Hydra are documented here. This project follows [Seman
 
 ## [Unreleased]
 
+### Changed
+
+- **License change to Apache-2.0:** the repository is now licensed under the Apache License, Version 2.0 (`LICENSE`). The Microsoft AGT (`agentmesh`, MIT) attribution and its MIT license text are preserved in `NOTICE`. Apache-2.0 applies from this change onward; earlier releases keep their original terms.
+
 ## [1.0.2] — 2026-12-19
 
 

@@ -40,8 +40,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist staging
+          cp LICENSE NOTICE dist/
           cp target/${{ matrix.target }}/release/hydra dist/${{ matrix.artifact }}
-          tar -czf staging/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
+          tar -czf staging/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }} LICENSE NOTICE
           (cd staging && sha256sum ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256)
       - uses: actions/upload-artifact@v4
         with:
